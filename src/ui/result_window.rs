@@ -1,0 +1,1085 @@
+//! Modern native bilingual Win32 popup window for displaying, editing, copying, translating,
+//! and pinning OCR results.
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Once};
+use std::thread;
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateFontW, CreateSolidBrush, DeleteObject, FillRect, GetMonitorInfoW, MonitorFromPoint,
+    SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, TRANSPARENT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_ESCAPE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
+    GetParent, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindow, LoadCursorW,
+    MoveWindow, PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW,
+    ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, HMENU, IDC_ARROW,
+    MINMAXINFO, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_NCDESTROY,
+    WM_SETFONT, WM_SIZE, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+};
+
+use crate::config::AppConfig;
+use crate::platform::clipboard;
+use crate::translate::{self, TranslationResult};
+
+/// Custom window message posted to the main controller window when the user clicks "贴图到桌面".
+pub const WM_PIN_TEXT_REQUEST: u32 = 0x8000 + 301;
+
+/// Internal message posted from background translation threads to the result window.
+const WM_APP_TRANSLATE_DONE: u32 = WM_APP + 101;
+
+const RESULT_WINDOW_CLASS: PCWSTR = w!("HgJietuOcrResultWindow");
+
+const IDC_OCR_EDIT: usize = 101;
+const IDC_TRANS_EDIT: usize = 102;
+const IDC_BTN_COPY_OCR: usize = 201;
+const IDC_BTN_COPY_TRANS: usize = 202;
+const IDC_BTN_TRANSLATE: usize = 203;
+const IDC_BTN_PIN: usize = 204;
+const IDC_BTN_CLOSE: usize = 205;
+
+const EM_SETSEL: u32 = 0x00B1;
+const TRANSLATING_PLACEHOLDER: &str = "正在翻译...";
+
+/// Base logical window dimensions at 96 DPI.
+const BASE_WIDTH: i32 = 560;
+const BASE_HEIGHT: i32 = 480;
+const MIN_WIDTH: i32 = 460;
+const MIN_HEIGHT: i32 = 360;
+
+/// Global handoff slot for text waiting to be pinned to the desktop by the controller window.
+static PENDING_PIN_TEXT: Mutex<Option<String>> = Mutex::new(None);
+static REGISTER_CLASS_ONCE: Once = Once::new();
+static ORIG_EDIT_WNDPROC: AtomicUsize = AtomicUsize::new(0);
+static ORIG_BUTTON_WNDPROC: AtomicUsize = AtomicUsize::new(0);
+
+type PendingTranslation = Arc<Mutex<Option<(u64, Result<TranslationResult, String>)>>>;
+
+/// Takes and clears the pending text queued by clicking "贴图到桌面" in an OCR result window.
+pub fn take_pending_pin_text() -> Option<String> {
+    PENDING_PIN_TEXT
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+}
+
+fn store_pending_pin_text(text: String) {
+    if let Ok(mut guard) = PENDING_PIN_TEXT.lock() {
+        *guard = Some(text);
+    }
+}
+
+/// Pure rectangle helper used to compute and test responsive window layouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ControlRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WindowLayout {
+    pub ocr_label: ControlRect,
+    pub ocr_edit: ControlRect,
+    pub trans_label: ControlRect,
+    pub trans_edit: ControlRect,
+    pub buttons: [ControlRect; 5],
+}
+
+pub(crate) fn compute_layout(client_w: i32, client_h: i32, dpi: u32) -> WindowLayout {
+    let scale = |px: i32| ((px as i64 * dpi.max(96) as i64 + 48) / 96) as i32;
+
+    let cw = client_w.max(scale(300));
+    let ch = client_h.max(scale(260));
+    let pad = scale(14);
+    let label_h = scale(20);
+    let label_gap = scale(4);
+    let section_gap = scale(10);
+    let btn_h = scale(32);
+    let btn_gap = scale(8);
+    let content_w = (cw - pad * 2).max(100);
+
+    let fixed_h = pad * 2 + label_h * 2 + label_gap * 2 + section_gap * 2 + btn_h;
+    let edits_total_h = (ch - fixed_h).max(scale(100));
+    let ocr_edit_h = (edits_total_h * 46 / 100).max(scale(48));
+    let trans_edit_h = (edits_total_h - ocr_edit_h).max(scale(48));
+
+    let y_ocr_label = pad;
+    let y_ocr_edit = y_ocr_label + label_h + label_gap;
+    let y_trans_label = y_ocr_edit + ocr_edit_h + section_gap;
+    let y_trans_edit = y_trans_label + label_h + label_gap;
+    let y_btns = y_trans_edit + trans_edit_h + section_gap;
+
+    // 5 buttons with slightly wider "翻译 / 切换中英" button (weights: 18, 18, 28, 22, 14).
+    let weights = [18i32, 18, 28, 22, 14];
+    let total_weight: i32 = weights.iter().sum();
+    let total_btn_w = (content_w - btn_gap * 4).max(50);
+
+    let mut buttons = [ControlRect {
+        x: 0,
+        y: y_btns,
+        w: 0,
+        h: btn_h,
+    }; 5];
+    let mut cursor_x = pad;
+    for i in 0..5 {
+        let w = if i == 4 {
+            (pad + content_w - cursor_x).max(20)
+        } else {
+            (total_btn_w * weights[i] / total_weight).max(20)
+        };
+        buttons[i] = ControlRect {
+            x: cursor_x,
+            y: y_btns,
+            w,
+            h: btn_h,
+        };
+        cursor_x += w + btn_gap;
+    }
+
+    WindowLayout {
+        ocr_label: ControlRect {
+            x: pad,
+            y: y_ocr_label,
+            w: content_w,
+            h: label_h,
+        },
+        ocr_edit: ControlRect {
+            x: pad,
+            y: y_ocr_edit,
+            w: content_w,
+            h: ocr_edit_h,
+        },
+        trans_label: ControlRect {
+            x: pad,
+            y: y_trans_label,
+            w: content_w,
+            h: label_h,
+        },
+        trans_edit: ControlRect {
+            x: pad,
+            y: y_trans_edit,
+            w: content_w,
+            h: trans_edit_h,
+        },
+        buttons,
+    }
+}
+
+/// Converts LF/CR line endings to CRLF as required by Win32 multiline `EDIT` controls.
+pub(crate) fn to_crlf(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    normalized.replace('\n', "\r\n")
+}
+
+/// Normalizes CRLF/CR line endings read back from a Win32 `EDIT` control into LF.
+pub(crate) fn from_crlf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Picks the next target language when the user clicks "翻译 / 切换中英".
+pub(crate) fn next_toggle_target(
+    last_target: Option<&str>,
+    source_text: &str,
+    configured_target: &str,
+) -> &'static str {
+    match last_target {
+        None => translate::detect_target_lang(source_text, configured_target),
+        Some(prev) if prev.eq_ignore_ascii_case("en") => "zh-CN",
+        Some(_) => "en",
+    }
+}
+
+/// Chooses the text to pin to the desktop: prefers valid non-empty translation, otherwise OCR text.
+pub(crate) fn select_pin_text(ocr_text: &str, trans_text: &str, has_trans_error: bool) -> Option<String> {
+    let trans_trimmed = trans_text.trim();
+    if !has_trans_error && !trans_trimmed.is_empty() && trans_trimmed != TRANSLATING_PLACEHOLDER {
+        return Some(trans_trimmed.to_string());
+    }
+    let ocr_trimmed = ocr_text.trim();
+    if !ocr_trimmed.is_empty() {
+        return Some(ocr_trimmed.to_string());
+    }
+    None
+}
+
+struct ResultWindowState {
+    owner_hwnd: HWND,
+    config: AppConfig,
+    ocr_label: HWND,
+    ocr_edit: HWND,
+    trans_label: HWND,
+    trans_edit: HWND,
+    buttons: [HWND; 5],
+    body_font: HFONT,
+    label_font: HFONT,
+    bg_brush: HBRUSH,
+    latest_request_id: Arc<AtomicU64>,
+    last_target_lang: Option<String>,
+    last_translation_failed: bool,
+    cancelled: Arc<AtomicBool>,
+    pending_result: PendingTranslation,
+}
+
+/// Stores a translation result into `pending` only if `req_id` is still the latest active request
+/// and is not older than any unconsumed result already stored. Returns `true` when the caller
+/// should post `WM_APP_TRANSLATE_DONE`.
+fn store_translation_if_latest(
+    pending: &PendingTranslation,
+    latest_request_id: &AtomicU64,
+    cancelled: &AtomicBool,
+    req_id: u64,
+    result: Result<TranslationResult, String>,
+) -> bool {
+    if cancelled.load(Ordering::Acquire) || latest_request_id.load(Ordering::Acquire) != req_id {
+        return false;
+    }
+    let Ok(mut guard) = pending.lock() else {
+        return false;
+    };
+    if cancelled.load(Ordering::Acquire) || latest_request_id.load(Ordering::Acquire) != req_id {
+        return false;
+    }
+    if guard.as_ref().is_some_and(|(prev, _)| req_id < *prev) {
+        return false;
+    }
+    *guard = Some((req_id, result));
+    true
+}
+
+impl Drop for ResultWindowState {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        unsafe {
+            if !self.body_font.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.body_font.0));
+            }
+            if !self.label_font.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.label_font.0));
+            }
+            if !self.bg_brush.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.bg_brush.0));
+            }
+        }
+    }
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn set_window_text_utf8(hwnd: HWND, text: &str) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let wide = to_wide_null(text);
+    unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+    }
+}
+
+fn get_window_text_utf8(hwnd: HWND) -> String {
+    if hwnd.is_invalid() {
+        return String::new();
+    }
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let copied = GetWindowTextW(hwnd, &mut buf);
+        from_crlf(&String::from_utf16_lossy(&buf[..copied as usize]))
+    }
+}
+
+fn create_ui_font(dpi: u32, height_96: i32, weight: i32) -> HFONT {
+    let scaled_h = -((height_96 * dpi.max(96) as i32 + 48) / 96);
+    unsafe {
+        CreateFontW(
+            scaled_h,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            w!("Microsoft YaHei UI"),
+        )
+    }
+}
+
+fn apply_font(hwnd: HWND, font: HFONT) {
+    if !hwnd.is_invalid() && !font.is_invalid() {
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        }
+    }
+}
+
+fn move_control(hwnd: HWND, rect: ControlRect) {
+    if !hwnd.is_invalid() {
+        unsafe {
+            let _ = MoveWindow(hwnd, rect.x, rect.y, rect.w, rect.h, true);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ChildHandles {
+    ocr_label: HWND,
+    ocr_edit: HWND,
+    trans_label: HWND,
+    trans_edit: HWND,
+    buttons: [HWND; 5],
+}
+
+fn layout_controls(hwnd: HWND, children: ChildHandles) {
+    let mut rc = RECT::default();
+    unsafe {
+        if GetClientRect(hwnd, &mut rc).is_err() {
+            return;
+        }
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let layout = compute_layout(rc.right - rc.left, rc.bottom - rc.top, dpi);
+
+    move_control(children.ocr_label, layout.ocr_label);
+    move_control(children.ocr_edit, layout.ocr_edit);
+    move_control(children.trans_label, layout.trans_label);
+    move_control(children.trans_edit, layout.trans_edit);
+    for (btn, rect) in children.buttons.iter().zip(layout.buttons.iter()) {
+        move_control(*btn, *rect);
+    }
+}
+
+fn target_display_name(target_lang: &str) -> &'static str {
+    match target_lang {
+        "en" => "英文",
+        "ja" => "日文",
+        "ko" => "韩文",
+        _ => "中文",
+    }
+}
+
+fn start_translation(hwnd: HWND, cell: &RefCell<ResultWindowState>, target_lang: &str) {
+    let Ok((ocr_edit, trans_label, trans_edit)) = cell
+        .try_borrow()
+        .map(|st| (st.ocr_edit, st.trans_label, st.trans_edit))
+    else {
+        return;
+    };
+
+    let source_text = get_window_text_utf8(ocr_edit);
+    if source_text.trim().is_empty() {
+        if let Ok(mut st) = cell.try_borrow_mut() {
+            st.last_translation_failed = true;
+        }
+        set_window_text_utf8(trans_label, "翻译结果（原文为空）");
+        set_window_text_utf8(trans_edit, "");
+        return;
+    }
+
+    let (req_id, cfg, cancelled, pending, latest_req) = {
+        let Ok(mut st) = cell.try_borrow_mut() else {
+            return;
+        };
+        let req_id = st.latest_request_id.fetch_add(1, Ordering::AcqRel) + 1;
+        st.last_target_lang = Some(target_lang.to_string());
+        st.last_translation_failed = false;
+        (
+            req_id,
+            st.config.clone(),
+            Arc::clone(&st.cancelled),
+            Arc::clone(&st.pending_result),
+            Arc::clone(&st.latest_request_id),
+        )
+    };
+
+    // No RefCell borrow is held while updating child controls (SetWindowTextW on STATIC
+    // synchronously dispatches WM_CTLCOLORSTATIC back into result_wnd_proc).
+    set_window_text_utf8(
+        trans_label,
+        &format!("翻译结果（正在翻译为{}...）", target_display_name(target_lang)),
+    );
+    set_window_text_utf8(trans_edit, TRANSLATING_PLACEHOLDER);
+
+    let target = target_lang.to_string();
+    let hwnd_raw = hwnd.0 as usize;
+
+    thread::spawn(move || {
+        let result = translate::translate_text(&source_text, &cfg, Some(&target));
+        if !store_translation_if_latest(&pending, &latest_req, &cancelled, req_id, result) {
+            return;
+        }
+        let target_hwnd = HWND(hwnd_raw as *mut c_void);
+        if !cancelled.load(Ordering::Acquire)
+            && latest_req.load(Ordering::Acquire) == req_id
+            && unsafe { IsWindow(target_hwnd).as_bool() }
+        {
+            unsafe {
+                let _ = PostMessageW(
+                    target_hwnd,
+                    WM_APP_TRANSLATE_DONE,
+                    WPARAM(req_id as usize),
+                    LPARAM(0),
+                );
+            }
+        }
+    });
+}
+
+fn subclass_child(child: HWND, storage: &AtomicUsize, proc_fn: WNDPROC) {
+    if child.is_invalid() {
+        return;
+    }
+    unsafe {
+        let prev = SetWindowLongPtrW(
+            child,
+            GWLP_WNDPROC,
+            proc_fn.map(|f| f as usize).unwrap_or(0) as isize,
+        ) as usize;
+        if prev != 0 {
+            let _ = storage.compare_exchange(0, prev, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+}
+
+unsafe extern "system" fn edit_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_KEYDOWN {
+        let vk = wparam.0 as u16;
+        if vk == VK_ESCAPE.0 {
+            if let Ok(parent) = GetParent(hwnd) {
+                if !parent.is_invalid() {
+                    let _ = PostMessageW(parent, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+            return LRESULT(0);
+        }
+        if vk == b'A' as u16 && (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
+            let _ = SendMessageW(hwnd, EM_SETSEL, WPARAM(0), LPARAM(-1));
+            return LRESULT(0);
+        }
+    }
+    let orig = ORIG_EDIT_WNDPROC.load(Ordering::Acquire);
+    if orig != 0 {
+        let prev: WNDPROC = Some(std::mem::transmute::<
+            usize,
+            unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+        >(orig));
+        CallWindowProcW(prev, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+unsafe extern "system" fn button_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_KEYDOWN && wparam.0 as u16 == VK_ESCAPE.0 {
+        if let Ok(parent) = GetParent(hwnd) {
+            if !parent.is_invalid() {
+                let _ = PostMessageW(parent, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        return LRESULT(0);
+    }
+    let orig = ORIG_BUTTON_WNDPROC.load(Ordering::Acquire);
+    if orig != 0 {
+        let prev: WNDPROC = Some(std::mem::transmute::<
+            usize,
+            unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+        >(orig));
+        CallWindowProcW(prev, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+fn ensure_window_class_registered() {
+    REGISTER_CLASS_ONCE.call_once(|| unsafe {
+        let hinstance = GetModuleHandleW(None).unwrap_or_default();
+        let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(result_wnd_proc),
+            hInstance: hinstance.into(),
+            hCursor: cursor,
+            hbrBackground: HBRUSH::default(),
+            lpszClassName: RESULT_WINDOW_CLASS,
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc);
+    });
+}
+
+fn centered_window_origin(win_w: i32, win_h: i32) -> (i32, i32) {
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let work = mi.rcWork;
+            let work_w = work.right - work.left;
+            let work_h = work.bottom - work.top;
+            let x = work.left + (work_w - win_w) / 2;
+            let y = work.top + (work_h - win_h) / 2;
+            return (
+                x.clamp(work.left, (work.right - win_w).max(work.left)),
+                y.clamp(work.top, (work.bottom - win_h).max(work.top)),
+            );
+        }
+    }
+    (pt.x - win_w / 2, pt.y - win_h / 2)
+}
+
+/// Opens a modeless native Win32 OCR & Translation popup window centered on the active monitor.
+///
+/// When `auto_translate` is `true`, translation begins automatically on a background thread and
+/// updates the translation pane safely once complete.
+pub fn show_ocr_result_window(
+    owner_hwnd: HWND,
+    ocr_text: String,
+    auto_translate: bool,
+    config: AppConfig,
+) {
+    ensure_window_class_registered();
+
+    let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+
+    let (init_x, init_y) = centered_window_origin(BASE_WIDTH, BASE_HEIGHT);
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            RESULT_WINDOW_CLASS,
+            w!("HG Jietu — OCR 与翻译"),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            init_x,
+            init_y,
+            BASE_WIDTH,
+            BASE_HEIGHT,
+            HWND::default(),
+            None,
+            hinstance,
+            None,
+        )
+    };
+
+    let hwnd = match hwnd {
+        Ok(h) if !h.is_invalid() => h,
+        _ => return,
+    };
+
+    // Scale initial window size for the monitor's DPI and re-center cleanly.
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    if dpi != 96 {
+        let scaled_w = (BASE_WIDTH as i64 * dpi as i64 / 96) as i32;
+        let scaled_h = (BASE_HEIGHT as i64 * dpi as i64 / 96) as i32;
+        let (cx, cy) = centered_window_origin(scaled_w, scaled_h);
+        unsafe {
+            let _ = MoveWindow(hwnd, cx, cy, scaled_w, scaled_h, false);
+        }
+    }
+
+    let bg_brush = unsafe { CreateSolidBrush(COLORREF(0x00FA_F7F5)) }; // RGB(245, 247, 250)
+    let body_font = create_ui_font(dpi, 15, FW_NORMAL.0 as i32);
+    let label_font = create_ui_font(dpi, 14, FW_SEMIBOLD.0 as i32);
+
+    let ocr_label = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!("识别原文 (OCR)"),
+            WS_CHILD | WS_VISIBLE,
+            0,
+            0,
+            100,
+            20,
+            hwnd,
+            None,
+            hinstance,
+            None,
+        )
+        .unwrap_or_default()
+    };
+
+    let edit_style = WINDOW_STYLE(
+        WS_CHILD.0
+            | WS_VISIBLE.0
+            | WS_VSCROLL.0
+            | WS_TABSTOP.0
+            | WS_BORDER.0
+            | ES_MULTILINE as u32
+            | ES_AUTOVSCROLL as u32
+            | ES_WANTRETURN as u32,
+    );
+
+    let ocr_edit = unsafe {
+        CreateWindowExW(
+            WS_EX_CLIENTEDGE,
+            w!("EDIT"),
+            PCWSTR::null(),
+            edit_style,
+            0,
+            0,
+            100,
+            100,
+            hwnd,
+            HMENU(IDC_OCR_EDIT as *mut c_void),
+            hinstance,
+            None,
+        )
+        .unwrap_or_default()
+    };
+
+    let trans_label = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!("翻译结果"),
+            WS_CHILD | WS_VISIBLE,
+            0,
+            0,
+            100,
+            20,
+            hwnd,
+            None,
+            hinstance,
+            None,
+        )
+        .unwrap_or_default()
+    };
+
+    let trans_edit = unsafe {
+        CreateWindowExW(
+            WS_EX_CLIENTEDGE,
+            w!("EDIT"),
+            PCWSTR::null(),
+            edit_style,
+            0,
+            0,
+            100,
+            100,
+            hwnd,
+            HMENU(IDC_TRANS_EDIT as *mut c_void),
+            hinstance,
+            None,
+        )
+        .unwrap_or_default()
+    };
+
+    let btn_specs = [
+        (IDC_BTN_COPY_OCR, w!("复制原文")),
+        (IDC_BTN_COPY_TRANS, w!("复制译文")),
+        (IDC_BTN_TRANSLATE, w!("翻译 / 切换中英")),
+        (IDC_BTN_PIN, w!("贴图到桌面")),
+        (IDC_BTN_CLOSE, w!("关闭")),
+    ];
+    let btn_style = WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON as u32);
+    let mut buttons = [HWND::default(); 5];
+    for (idx, &(id, label)) in btn_specs.iter().enumerate() {
+        buttons[idx] = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                label,
+                btn_style,
+                0,
+                0,
+                80,
+                30,
+                hwnd,
+                HMENU(id as *mut c_void),
+                hinstance,
+                None,
+            )
+            .unwrap_or_default()
+        };
+        apply_font(buttons[idx], body_font);
+        subclass_child(buttons[idx], &ORIG_BUTTON_WNDPROC, Some(button_subclass_proc));
+    }
+
+    apply_font(ocr_label, label_font);
+    apply_font(trans_label, label_font);
+    apply_font(ocr_edit, body_font);
+    apply_font(trans_edit, body_font);
+
+    subclass_child(ocr_edit, &ORIG_EDIT_WNDPROC, Some(edit_subclass_proc));
+    subclass_child(trans_edit, &ORIG_EDIT_WNDPROC, Some(edit_subclass_proc));
+
+    set_window_text_utf8(ocr_edit, &to_crlf(&ocr_text));
+
+    // Attach heap state only after CreateWindowExW has succeeded so WM_NCDESTROY is the sole owner.
+    let state = Box::new(RefCell::new(ResultWindowState {
+        owner_hwnd,
+        config: config.clone(),
+        ocr_label,
+        ocr_edit,
+        trans_label,
+        trans_edit,
+        buttons,
+        body_font,
+        label_font,
+        bg_brush,
+        latest_request_id: Arc::new(AtomicU64::new(0)),
+        last_target_lang: None,
+        last_translation_failed: false,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        pending_result: Arc::new(Mutex::new(None)),
+    }));
+    let state_ptr = Box::into_raw(state);
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+    }
+
+    let children = ChildHandles {
+        ocr_label,
+        ocr_edit,
+        trans_label,
+        trans_edit,
+        buttons,
+    };
+    layout_controls(hwnd, children);
+
+    if auto_translate && !ocr_text.trim().is_empty() {
+        let target = translate::detect_target_lang(&ocr_text, &config.translate_target_lang);
+        let cell = unsafe { &*state_ptr };
+        start_translation(hwnd, cell, target);
+    }
+
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+unsafe extern "system" fn result_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<ResultWindowState>;
+    if state_ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    if msg == WM_NCDESTROY {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        drop(Box::from_raw(state_ptr as *mut RefCell<ResultWindowState>));
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let cell = &*state_ptr;
+
+    match msg {
+        WM_SIZE => {
+            let children = cell.try_borrow().ok().map(|st| ChildHandles {
+                ocr_label: st.ocr_label,
+                ocr_edit: st.ocr_edit,
+                trans_label: st.trans_label,
+                trans_edit: st.trans_edit,
+                buttons: st.buttons,
+            });
+            if let Some(ch) = children {
+                layout_controls(hwnd, ch);
+            }
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            mmi.ptMinTrackSize.x = (MIN_WIDTH as i64 * dpi as i64 / 96) as i32;
+            mmi.ptMinTrackSize.y = (MIN_HEIGHT as i64 * dpi as i64 / 96) as i32;
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => {
+            let bg_brush = cell.try_borrow().ok().map(|st| st.bg_brush);
+            if let Some(brush) = bg_brush {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                let mut rc = RECT::default();
+                if GetClientRect(hwnd, &mut rc).is_ok() {
+                    let _ = FillRect(hdc, &rc, brush);
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLORSTATIC => {
+            if let Ok(st) = cell.try_borrow() {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                SetTextColor(hdc, COLORREF(0x002A_170F)); // deep slate text
+                SetBkMode(hdc, TRANSPARENT);
+                SetBkColor(hdc, COLORREF(0x00FA_F7F5));
+                return LRESULT(st.bg_brush.0 as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_KEYDOWN => {
+            if wparam.0 as u16 == VK_ESCAPE.0 {
+                let _ = DestroyWindow(hwnd);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_COMMAND => {
+            let ctrl_id = wparam.0 & 0xFFFF;
+            match ctrl_id {
+                IDC_BTN_COPY_OCR => {
+                    let handles = cell.try_borrow().ok().map(|st| (st.ocr_edit, st.ocr_label));
+                    if let Some((ocr_edit, ocr_label)) = handles {
+                        let text = get_window_text_utf8(ocr_edit);
+                        if !text.trim().is_empty() && clipboard::copy_text_to_clipboard(&text).is_ok()
+                        {
+                            set_window_text_utf8(ocr_label, "识别原文 (OCR)  ✓ 已复制");
+                        }
+                    }
+                    LRESULT(0)
+                }
+                IDC_BTN_COPY_TRANS => {
+                    let handles = cell
+                        .try_borrow()
+                        .ok()
+                        .map(|st| (st.trans_edit, st.trans_label));
+                    if let Some((trans_edit, trans_label)) = handles {
+                        let text = get_window_text_utf8(trans_edit);
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty()
+                            && trimmed != TRANSLATING_PLACEHOLDER
+                            && clipboard::copy_text_to_clipboard(trimmed).is_ok()
+                        {
+                            set_window_text_utf8(trans_label, "翻译结果  ✓ 已复制");
+                        }
+                    }
+                    LRESULT(0)
+                }
+                IDC_BTN_TRANSLATE => {
+                    let info = cell.try_borrow().ok().map(|st| {
+                        (
+                            st.ocr_edit,
+                            st.last_target_lang.clone(),
+                            st.config.translate_target_lang.clone(),
+                        )
+                    });
+                    if let Some((ocr_edit, last_target, configured_target)) = info {
+                        let text = get_window_text_utf8(ocr_edit);
+                        let next_target =
+                            next_toggle_target(last_target.as_deref(), &text, &configured_target);
+                        start_translation(hwnd, cell, next_target);
+                    }
+                    LRESULT(0)
+                }
+                IDC_BTN_PIN => {
+                    let info = cell.try_borrow().ok().map(|st| {
+                        (
+                            st.owner_hwnd,
+                            st.ocr_edit,
+                            st.trans_edit,
+                            st.last_translation_failed,
+                        )
+                    });
+                    if let Some((owner, ocr_edit, trans_edit, failed)) = info {
+                        let ocr = get_window_text_utf8(ocr_edit);
+                        let trans = get_window_text_utf8(trans_edit);
+                        if let Some(text) = select_pin_text(&ocr, &trans, failed) {
+                            store_pending_pin_text(text);
+                            if !owner.is_invalid() && IsWindow(owner).as_bool() {
+                                let _ = PostMessageW(
+                                    owner,
+                                    WM_PIN_TEXT_REQUEST,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+                    LRESULT(0)
+                }
+                IDC_BTN_CLOSE => {
+                    let _ = DestroyWindow(hwnd);
+                    LRESULT(0)
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+        WM_APP_TRANSLATE_DONE => {
+            let info = cell.try_borrow().ok().map(|st| {
+                (
+                    Arc::clone(&st.pending_result),
+                    Arc::clone(&st.latest_request_id),
+                    st.trans_label,
+                    st.trans_edit,
+                )
+            });
+            if let Some((pending, latest_req, trans_label, trans_edit)) = info {
+                let item = pending.lock().ok().and_then(|mut guard| guard.take());
+                if let Some((req_id, res)) = item {
+                    if req_id == latest_req.load(Ordering::Acquire) {
+                        let (failed, label_text, body_text) = match res {
+                            Ok(tr) => (
+                                false,
+                                format!(
+                                    "翻译结果（{} · {}）",
+                                    target_display_name(&tr.target_lang),
+                                    tr.engine
+                                ),
+                                to_crlf(&tr.translated_text),
+                            ),
+                            Err(err) => (true, "翻译结果（失败）".to_string(), to_crlf(&err)),
+                        };
+                        if let Ok(mut st) = cell.try_borrow_mut() {
+                            st.last_translation_failed = failed;
+                        }
+                        // Borrow dropped before SetWindowTextW so WM_CTLCOLORSTATIC succeeds.
+                        set_window_text_utf8(trans_label, &label_text);
+                        set_window_text_utf8(trans_edit, &body_text);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            if let Ok(st) = cell.try_borrow() {
+                st.cancelled.store(true, Ordering::Release);
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_pin_text_store_and_take_roundtrip() {
+        let _ = take_pending_pin_text();
+        store_pending_pin_text("测试贴图文本".to_string());
+        assert_eq!(take_pending_pin_text(), Some("测试贴图文本".to_string()));
+        assert_eq!(take_pending_pin_text(), None);
+    }
+
+    #[test]
+    fn crlf_conversion_roundtrips_cleanly() {
+        assert_eq!(to_crlf("a\nb\nc"), "a\r\nb\r\nc");
+        assert_eq!(to_crlf("a\r\nb\rc"), "a\r\nb\r\nc");
+        assert_eq!(from_crlf("a\r\nb\r\nc"), "a\nb\nc");
+    }
+
+    #[test]
+    fn next_toggle_target_alternates_between_zh_and_en() {
+        assert_eq!(next_toggle_target(None, "Hello world", "auto"), "zh-CN");
+        assert_eq!(next_toggle_target(None, "你好世界", "auto"), "en");
+        assert_eq!(next_toggle_target(Some("zh-CN"), "Hello", "auto"), "en");
+        assert_eq!(next_toggle_target(Some("en"), "Hello", "auto"), "zh-CN");
+    }
+
+    #[test]
+    fn select_pin_text_prefers_valid_translation_and_falls_back_to_ocr() {
+        assert_eq!(
+            select_pin_text("Hello", "你好", false),
+            Some("你好".to_string())
+        );
+        assert_eq!(
+            select_pin_text("Hello", TRANSLATING_PLACEHOLDER, false),
+            Some("Hello".to_string())
+        );
+        assert_eq!(
+            select_pin_text("Hello", "翻译失败：网络超时", true),
+            Some("Hello".to_string())
+        );
+        assert_eq!(select_pin_text("  ", "  ", false), None);
+    }
+
+    #[test]
+    fn compute_layout_produces_non_overlapping_controls() {
+        for &(w, h, dpi) in &[(560, 480, 96), (460, 360, 96), (900, 720, 144)] {
+            let layout = compute_layout(w, h, dpi);
+            assert!(layout.ocr_edit.w > 0 && layout.ocr_edit.h > 0);
+            assert!(layout.trans_edit.w > 0 && layout.trans_edit.h > 0);
+            assert!(layout.ocr_label.y + layout.ocr_label.h <= layout.ocr_edit.y);
+            assert!(layout.ocr_edit.y + layout.ocr_edit.h <= layout.trans_label.y);
+            assert!(layout.trans_label.y + layout.trans_label.h <= layout.trans_edit.y);
+            assert!(layout.trans_edit.y + layout.trans_edit.h <= layout.buttons[0].y);
+            for pair in layout.buttons.windows(2) {
+                assert!(pair[0].x + pair[0].w <= pair[1].x);
+            }
+            let last_btn = layout.buttons[4];
+            assert!(last_btn.x + last_btn.w <= w);
+            assert!(last_btn.y + last_btn.h <= h);
+        }
+    }
+
+    #[test]
+    fn stale_translation_result_cannot_overwrite_newer_request() {
+        let pending: PendingTranslation = Arc::new(Mutex::new(None));
+        let latest = AtomicU64::new(2);
+        let cancelled = AtomicBool::new(false);
+
+        let res2 = Ok(TranslationResult {
+            source_lang: "en".to_string(),
+            target_lang: "zh-CN".to_string(),
+            translated_text: "新译文".to_string(),
+            engine: "Google".to_string(),
+        });
+        let res1 = Ok(TranslationResult {
+            source_lang: "en".to_string(),
+            target_lang: "zh-CN".to_string(),
+            translated_text: "旧译文".to_string(),
+            engine: "Google".to_string(),
+        });
+
+        assert!(store_translation_if_latest(&pending, &latest, &cancelled, 2, res2));
+        // Stale req 1 completing after req 2 must be rejected and must not overwrite req 2.
+        assert!(!store_translation_if_latest(&pending, &latest, &cancelled, 1, res1));
+
+        let stored = pending.lock().unwrap().take().expect("req 2 preserved");
+        assert_eq!(stored.0, 2);
+        assert_eq!(stored.1.unwrap().translated_text, "新译文");
+
+        // Cancelled window must also reject writes.
+        cancelled.store(true, Ordering::Release);
+        assert!(!store_translation_if_latest(
+            &pending,
+            &latest,
+            &cancelled,
+            2,
+            Err("ignored".to_string())
+        ));
+        assert!(pending.lock().unwrap().is_none());
+    }
+}

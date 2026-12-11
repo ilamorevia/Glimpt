@@ -1,0 +1,981 @@
+//! Entry point for `jietu` — lightweight Windows screenshot, annotation, and pin tool.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+pub mod annotation;
+pub mod capture;
+pub mod config;
+pub mod ocr;
+pub mod overlay;
+pub mod pin;
+pub mod platform;
+pub mod render;
+pub mod scroll;
+pub mod translate;
+pub mod types;
+pub mod ui;
+pub mod updater;
+pub mod win_detect;
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, IsWindow, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetWindowLongPtrW, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, IDYES, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_YESNO, MESSAGEBOX_RESULT,
+    MESSAGEBOX_STYLE, MSG, SW_SHOWNORMAL, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONUP,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+};
+
+use crate::config::AppConfig;
+use crate::overlay::OverlayAction;
+use crate::pin::PinManager;
+use crate::platform::tray::{
+    TrayIcon, HOTKEY_ID_CAPTURE, HOTKEY_ID_PIN, HOTKEY_ID_SCROLL, IDM_AUTOSTART, IDM_CAPTURE,
+    IDM_CHECK_UPDATE, IDM_CLOSE_ALL_PINS, IDM_DISABLE_CLICKTHROUGH, IDM_EXIT, IDM_OPEN_CONFIG,
+    IDM_PIN_CLIPBOARD, IDM_RELOAD_CONFIG, IDM_SCROLL_CAPTURE, WM_TRAY_ICON,
+};
+use crate::platform::{clipboard, tray};
+use crate::scroll::ScrollCaptureAction;
+use crate::ui::result_window::WM_PIN_TEXT_REQUEST;
+use crate::updater::{UpdateCheckOutcome, UpdateInfo};
+use crate::win_detect::WindowDetector;
+
+const CONTROLLER_WINDOW_CLASS: PCWSTR = w!("JietuControllerWindow");
+const SINGLE_INSTANCE_MUTEX: PCWSTR = w!("Local\\JietuSnipasteSingleInstanceMutex");
+const WM_UPDATE_CHECK_DONE: u32 = WM_APP + 310;
+const WM_UPDATE_APPLY_DONE: u32 = WM_APP + 311;
+const RELEASE_NOTES_MAX_CHARS: usize = 400;
+
+struct UpdateCheckCompletion {
+    silent: bool,
+    result: Result<UpdateCheckOutcome, String>,
+}
+
+static PENDING_UPDATE_CHECKS: OnceLock<Mutex<VecDeque<UpdateCheckCompletion>>> = OnceLock::new();
+static PENDING_UPDATE_APPLY: OnceLock<Mutex<Option<Result<(), String>>>> = OnceLock::new();
+
+fn pending_update_checks() -> &'static Mutex<VecDeque<UpdateCheckCompletion>> {
+    PENDING_UPDATE_CHECKS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn pending_update_apply() -> &'static Mutex<Option<Result<(), String>>> {
+    PENDING_UPDATE_APPLY.get_or_init(|| Mutex::new(None))
+}
+
+struct ComGuard {
+    initialized: bool,
+}
+
+impl ComGuard {
+    fn init() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self {
+            initialized: hr.is_ok(),
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+struct SingleInstanceGuard {
+    handle: HANDLE,
+}
+
+impl SingleInstanceGuard {
+    fn acquire() -> Option<Self> {
+        unsafe {
+            let handle = CreateMutexW(None, false, SINGLE_INSTANCE_MUTEX).ok()?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(handle);
+                return None;
+            }
+            Some(Self { handle })
+        }
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+struct ControllerState {
+    config: AppConfig,
+    tray: Option<TrayIcon>,
+    pin_manager: PinManager,
+    in_capture: bool,
+    update_in_progress: bool,
+    shutting_down: Arc<AtomicBool>,
+    taskbar_created_msg: u32,
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn show_message_box(
+    hwnd: HWND,
+    title: &str,
+    text: &str,
+    flags: MESSAGEBOX_STYLE,
+) -> MESSAGEBOX_RESULT {
+    let title_w = to_wide_null(title);
+    let text_w = to_wide_null(text);
+    unsafe {
+        MessageBoxW(
+            hwnd,
+            PCWSTR(text_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            flags | MB_SETFOREGROUND,
+        )
+    }
+}
+
+fn has_update_source(cfg: &AppConfig) -> bool {
+    !cfg.update_repo.trim().is_empty() || !cfg.update_manifest_url.trim().is_empty()
+}
+
+fn truncate_release_notes(notes: &str, max_chars: usize) -> String {
+    let trimmed = notes.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut chars = trimmed.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+fn format_update_available_prompt(info: &UpdateInfo, current_version: &str) -> String {
+    let notes = truncate_release_notes(&info.notes, RELEASE_NOTES_MAX_CHARS);
+    if notes.is_empty() {
+        format!(
+            "发现新版本 v{}（当前 v{}）。\n\n是否立即下载并自动更新重启？",
+            info.version, current_version
+        )
+    } else {
+        format!(
+            "发现新版本 v{}（当前 v{}）。\n\n更新说明：\n{}\n\n是否立即下载并自动更新重启？",
+            info.version, current_version, notes
+        )
+    }
+}
+
+fn with_controller_state<R>(
+    hwnd: HWND,
+    f: impl FnOnce(&RefCell<ControllerState>) -> R,
+) -> Option<R> {
+    if unsafe { !IsWindow(hwnd).as_bool() } {
+        return None;
+    }
+    let state_ptr =
+        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<ControllerState> };
+    if state_ptr.is_null() {
+        return None;
+    }
+    let cell = unsafe { &*state_ptr };
+    Some(f(cell))
+}
+
+fn spawn_silent_startup_update_check(
+    hwnd: HWND,
+    cfg: AppConfig,
+    shutting_down: Arc<AtomicBool>,
+) {
+    let hwnd_raw = hwnd.0 as usize;
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(5));
+        if shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let result = updater::check_for_updates(&cfg);
+        if shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut queue) = pending_update_checks().lock() {
+            queue.push_back(UpdateCheckCompletion {
+                silent: true,
+                result,
+            });
+        } else {
+            return;
+        }
+        let target_hwnd = HWND(hwnd_raw as *mut c_void);
+        if !shutting_down.load(Ordering::Acquire) && unsafe { IsWindow(target_hwnd).as_bool() } {
+            unsafe {
+                let _ = PostMessageW(target_hwnd, WM_UPDATE_CHECK_DONE, WPARAM(0), LPARAM(0));
+            }
+        }
+    });
+}
+
+fn trigger_check_for_updates(hwnd: HWND, cell: &RefCell<ControllerState>) {
+    let (mut cfg, shutting_down) = {
+        let Ok(mut state) = cell.try_borrow_mut() else {
+            return;
+        };
+        if state.update_in_progress {
+            drop(state);
+            tray::show_balloon_tip(hwnd, "HG Jietu", "正在检查或下载更新，请稍候...");
+            return;
+        }
+        state.update_in_progress = true;
+        (state.config.clone(), Arc::clone(&state.shutting_down))
+    };
+
+    // Pick up update source edits saved to config.toml without forcing an extra reload click.
+    if let Ok(content) = std::fs::read_to_string(config::config_path()) {
+        if let Ok(disk_cfg) = toml::from_str::<AppConfig>(&content) {
+            cfg.update_repo = disk_cfg.update_repo;
+            cfg.update_manifest_url = disk_cfg.update_manifest_url;
+            cfg.auto_check_updates = disk_cfg.auto_check_updates;
+        }
+    }
+
+    let hwnd_raw = hwnd.0 as usize;
+    thread::spawn(move || {
+        let result = updater::check_for_updates(&cfg);
+        if shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut queue) = pending_update_checks().lock() {
+            queue.push_back(UpdateCheckCompletion {
+                silent: false,
+                result,
+            });
+        } else {
+            return;
+        }
+        let target_hwnd = HWND(hwnd_raw as *mut c_void);
+        if !shutting_down.load(Ordering::Acquire) && unsafe { IsWindow(target_hwnd).as_bool() } {
+            unsafe {
+                let _ = PostMessageW(target_hwnd, WM_UPDATE_CHECK_DONE, WPARAM(0), LPARAM(0));
+            }
+        }
+    });
+}
+
+fn start_update_download_and_apply(hwnd: HWND, info: UpdateInfo) {
+    let Some(shutting_down) = with_controller_state(hwnd, |cell| {
+        cell.try_borrow()
+            .ok()
+            .map(|state| Arc::clone(&state.shutting_down))
+    })
+    .flatten() else {
+        return;
+    };
+
+    tray::show_balloon_tip(
+        hwnd,
+        "HG Jietu",
+        &format!("正在下载更新 v{}...", info.version),
+    );
+
+    let hwnd_raw = hwnd.0 as usize;
+    thread::spawn(move || {
+        let result = updater::download_and_apply_update(&info);
+        if shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut guard) = pending_update_apply().lock() {
+            *guard = Some(result);
+        } else {
+            return;
+        }
+        let target_hwnd = HWND(hwnd_raw as *mut c_void);
+        if !shutting_down.load(Ordering::Acquire) && unsafe { IsWindow(target_hwnd).as_bool() } {
+            unsafe {
+                let _ = PostMessageW(target_hwnd, WM_UPDATE_APPLY_DONE, WPARAM(0), LPARAM(0));
+            }
+        }
+    });
+}
+
+fn set_update_in_progress(hwnd: HWND, in_progress: bool) {
+    let _ = with_controller_state(hwnd, |cell| {
+        if let Ok(mut state) = cell.try_borrow_mut() {
+            state.update_in_progress = in_progress;
+        }
+    });
+}
+
+fn handle_update_check_done(hwnd: HWND) {
+    loop {
+        let next = pending_update_checks()
+            .lock()
+            .ok()
+            .and_then(|mut queue| queue.pop_front());
+        let Some(completion) = next else {
+            break;
+        };
+
+        if completion.silent {
+            if let Ok(UpdateCheckOutcome::Available(info)) = completion.result {
+                let busy = with_controller_state(hwnd, |cell| {
+                    cell.try_borrow()
+                        .map(|state| state.update_in_progress)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+                if !busy {
+                    tray::show_balloon_tip(
+                        hwnd,
+                        "HG Jietu 发现新版本",
+                        &format!(
+                            "检测到新版本 v{}（当前 v{}），右键托盘点击「检查更新」即可一键升级。",
+                            info.version,
+                            updater::CURRENT_VERSION
+                        ),
+                    );
+                }
+            }
+            continue;
+        }
+
+        // No RefCell borrow is held across any MessageBoxW or open_config_file call.
+        match completion.result {
+            Ok(UpdateCheckOutcome::NotConfigured) => {
+                let resp = show_message_box(
+                    hwnd,
+                    "HG Jietu — 检查更新",
+                    "尚未配置自动更新源。\n\n请在配置文件中设置 update_repo（例如 \"owner/jietu\"）或 update_manifest_url。\n\n是否立即打开配置文件？",
+                    MB_YESNO | MB_ICONINFORMATION,
+                );
+                set_update_in_progress(hwnd, false);
+                if resp == IDYES {
+                    let _ = with_controller_state(hwnd, |cell| {
+                        open_config_file(hwnd, cell);
+                    });
+                }
+            }
+            Ok(UpdateCheckOutcome::UpToDate { current }) => {
+                let _ = show_message_box(
+                    hwnd,
+                    "HG Jietu — 检查更新",
+                    &format!("HG Jietu 当前已是最新版本 (v{current})。"),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+                set_update_in_progress(hwnd, false);
+            }
+            Ok(UpdateCheckOutcome::Available(info)) => {
+                let prompt = format_update_available_prompt(&info, updater::CURRENT_VERSION);
+                let resp = show_message_box(
+                    hwnd,
+                    "HG Jietu — 发现新版本",
+                    &prompt,
+                    MB_YESNO | MB_ICONINFORMATION,
+                );
+                if resp == IDYES {
+                    // Keep update_in_progress = true while downloading & applying the update.
+                    start_update_download_and_apply(hwnd, info);
+                } else {
+                    set_update_in_progress(hwnd, false);
+                }
+            }
+            Err(err) => {
+                let _ = show_message_box(
+                    hwnd,
+                    "HG Jietu — 检查更新",
+                    &format!("检查更新失败：{err}"),
+                    MB_OK | MB_ICONWARNING,
+                );
+                set_update_in_progress(hwnd, false);
+            }
+        }
+    }
+}
+
+fn handle_update_apply_done(hwnd: HWND) {
+    let result = pending_update_apply()
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    let Some(result) = result else {
+        return;
+    };
+
+    match result {
+        Ok(()) => unsafe {
+            let _ = DestroyWindow(hwnd);
+        },
+        Err(err) => {
+            set_update_in_progress(hwnd, false);
+            let _ = show_message_box(
+                hwnd,
+                "HG Jietu — 自动更新",
+                &format!("自动更新失败：{err}"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+}
+
+fn dispatch_scroll_action(
+    hwnd: HWND,
+    cell: &RefCell<ControllerState>,
+    result: Result<ScrollCaptureAction, String>,
+    cfg: &AppConfig,
+) {
+    match result {
+        Ok(ScrollCaptureAction::Cancelled) => {}
+        Ok(ScrollCaptureAction::CopyToClipboard(img)) => {
+            let _ = clipboard::copy_image_to_clipboard(&img);
+        }
+        Ok(ScrollCaptureAction::SaveToFile(img)) => {
+            // Keep RefCell unborrowed across the modal Save As dialog.
+            if let Some(path) = tray::show_save_image_dialog(hwnd, &cfg.default_save_format) {
+                let _ = tray::save_image_to_file(&img, &path, cfg.jpeg_quality);
+            }
+        }
+        Ok(ScrollCaptureAction::PinToScreen {
+            image,
+            screen_x,
+            screen_y,
+        }) => {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                let st = &mut *state;
+                let _ = st
+                    .pin_manager
+                    .create_pin(image, screen_x, screen_y, &st.config);
+            }
+        }
+        Err(err) => {
+            tray::show_balloon_tip(hwnd, "Jietu 滚动截图", &format!("滚动截图失败：{err}"));
+        }
+    }
+}
+
+fn trigger_scroll_capture(hwnd: HWND, cell: &RefCell<ControllerState>) {
+    let cfg = {
+        let Ok(mut state) = cell.try_borrow_mut() else {
+            return;
+        };
+        if state.in_capture {
+            return;
+        }
+        state.in_capture = true;
+        state.config.clone()
+    };
+
+    let detector = WindowDetector::snapshot(None);
+    let selected_region = match capture::capture_virtual_screen() {
+        Ok(screen) => overlay::run_scroll_region_selector(screen, detector, &cfg)
+            .ok()
+            .flatten(),
+        Err(_) => None,
+    };
+
+    let scroll_result = selected_region.map(|region| scroll::run_scroll_capture(region, &cfg));
+
+    if let Ok(mut state) = cell.try_borrow_mut() {
+        state.in_capture = false;
+    }
+
+    if let Some(res) = scroll_result {
+        dispatch_scroll_action(hwnd, cell, res, &cfg);
+    }
+}
+
+fn trigger_capture(hwnd: HWND, cell: &RefCell<ControllerState>) {
+    let cfg = {
+        let Ok(mut state) = cell.try_borrow_mut() else {
+            return;
+        };
+        if state.in_capture {
+            return;
+        }
+        state.in_capture = true;
+        state.config.clone()
+    };
+
+    // Snapshot windows and capture desktop before creating the overlay window,
+    // with no RefCell borrow held across the modal overlay message loop.
+    let detector = WindowDetector::snapshot(None);
+    let action = match capture::capture_virtual_screen() {
+        Ok(screen) => overlay::run_capture_overlay(screen, detector, &cfg)
+            .unwrap_or(OverlayAction::Cancelled),
+        Err(_) => OverlayAction::Cancelled,
+    };
+
+    if let OverlayAction::StartScrollCapture { region_screen } = action {
+        // Keep in_capture true (with no RefCell borrow held) across the scroll capture session.
+        let scroll_res = scroll::run_scroll_capture(region_screen, &cfg);
+        if let Ok(mut state) = cell.try_borrow_mut() {
+            state.in_capture = false;
+        }
+        dispatch_scroll_action(hwnd, cell, scroll_res, &cfg);
+        return;
+    }
+
+    if let Ok(mut state) = cell.try_borrow_mut() {
+        state.in_capture = false;
+    }
+
+    match action {
+        OverlayAction::Cancelled => {}
+        OverlayAction::CopyToClipboard(img) => {
+            let _ = clipboard::copy_image_to_clipboard(&img);
+        }
+        OverlayAction::SaveToFile(img) => {
+            // Keep RefCell unborrowed across the modal Save As dialog.
+            if let Some(path) = tray::show_save_image_dialog(hwnd, &cfg.default_save_format) {
+                let _ = tray::save_image_to_file(&img, &path, cfg.jpeg_quality);
+            }
+        }
+        OverlayAction::PinToScreen {
+            image,
+            screen_x,
+            screen_y,
+        } => {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                let st = &mut *state;
+                let _ = st
+                    .pin_manager
+                    .create_pin(image, screen_x, screen_y, &st.config);
+            }
+        }
+        OverlayAction::CopyColor(color_text) => {
+            let _ = clipboard::copy_text_to_clipboard(&color_text);
+        }
+        OverlayAction::Ocr {
+            image,
+            auto_translate,
+        } => {
+            let text = match ocr::recognize_image(&image, &cfg.ocr_language) {
+                Ok(t) if !t.trim().is_empty() => t,
+                Ok(_) => "未识别到文字".to_string(),
+                Err(err) => format!("OCR 识别失败：{err}"),
+            };
+            ui::result_window::show_ocr_result_window(hwnd, text, auto_translate, cfg);
+        }
+        OverlayAction::StartScrollCapture { .. } => {}
+    }
+}
+
+fn trigger_pin_ocr_text(cell: &RefCell<ControllerState>) {
+    let Some(text) = ui::result_window::take_pending_pin_text() else {
+        return;
+    };
+    let Ok(img) = pin::render_text_to_pin_image(&text) else {
+        return;
+    };
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    let screen_x = pt.x - (img.width as i32) / 2;
+    let screen_y = pt.y - (img.height as i32) / 2;
+
+    if let Ok(mut state) = cell.try_borrow_mut() {
+        let st = &mut *state;
+        let _ = st
+            .pin_manager
+            .create_pin(img, screen_x, screen_y, &st.config);
+    }
+}
+
+fn register_hotkeys_with_feedback(hwnd: HWND, cfg: &AppConfig, notify_on_success: bool) {
+    match tray::register_app_hotkeys(hwnd, cfg) {
+        Ok(()) => {
+            if notify_on_success {
+                tray::show_balloon_tip(hwnd, "Jietu", "配置已重新加载");
+            }
+        }
+        Err(err_msg) => {
+            tray::show_balloon_tip(
+                hwnd,
+                "Jietu 热键冲突",
+                &format!(
+                    "部分快捷键注册失败，可能已被其他程序占用：{err_msg}\n请右键托盘打开配置文件修改。"
+                ),
+            );
+        }
+    }
+}
+
+fn trigger_pin_clipboard(cell: &RefCell<ControllerState>) {
+    let img = if let Ok(Some(img)) = clipboard::read_image_from_clipboard() {
+        img
+    } else if let Ok(Some(text)) = clipboard::read_text_from_clipboard() {
+        match pin::render_text_to_pin_image(&text) {
+            Ok(card) => card,
+            Err(_) => return,
+        }
+    } else {
+        return;
+    };
+
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    let screen_x = pt.x - (img.width as i32) / 2;
+    let screen_y = pt.y - (img.height as i32) / 2;
+
+    if let Ok(mut state) = cell.try_borrow_mut() {
+        let st = &mut *state;
+        let _ = st
+            .pin_manager
+            .create_pin(img, screen_x, screen_y, &st.config);
+    }
+}
+
+fn toggle_autostart(hwnd: HWND) {
+    let enable = !tray::is_autostart_enabled();
+    match tray::set_autostart_enabled(enable) {
+        Ok(()) => {
+            let msg = if enable {
+                "已开启开机自动启动"
+            } else {
+                "已关闭开机自动启动"
+            };
+            tray::show_balloon_tip(hwnd, "Jietu", msg);
+        }
+        Err(err) => {
+            tray::show_balloon_tip(hwnd, "Jietu", &format!("设置开机自动启动失败：{err}"));
+        }
+    }
+}
+
+fn reload_config_and_hotkeys(hwnd: HWND, cell: &RefCell<ControllerState>) {
+    tray::unregister_app_hotkeys(hwnd);
+    let new_cfg = AppConfig::load_or_default();
+    if let Ok(mut state) = cell.try_borrow_mut() {
+        state.config = new_cfg.clone();
+    }
+    register_hotkeys_with_feedback(hwnd, &new_cfg, true);
+}
+
+fn open_config_file(hwnd: HWND, cell: &RefCell<ControllerState>) {
+    let path = config::config_path();
+    if !path.exists() {
+        if let Ok(state) = cell.try_borrow() {
+            let _ = state.config.save();
+        }
+    }
+    let wide_path: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        ShellExecuteW(
+            hwnd,
+            w!("open"),
+            PCWSTR(wide_path.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+unsafe extern "system" fn controller_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        let state_ptr = cs.lpCreateParams as *mut RefCell<ControllerState>;
+        if !state_ptr.is_null() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<ControllerState>;
+    if state_ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    if msg == WM_NCDESTROY {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        drop(Box::from_raw(state_ptr as *mut RefCell<ControllerState>));
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    // Handle async updater completions before borrowing state_ptr so no &RefCell
+    // reference remains alive across modal MessageBoxW loops.
+    if msg == WM_UPDATE_CHECK_DONE {
+        handle_update_check_done(hwnd);
+        return LRESULT(0);
+    }
+    if msg == WM_UPDATE_APPLY_DONE {
+        handle_update_apply_done(hwnd);
+        return LRESULT(0);
+    }
+
+    let cell = &*state_ptr;
+
+    let taskbar_created_msg = cell
+        .try_borrow()
+        .map(|s| s.taskbar_created_msg)
+        .unwrap_or(0);
+    if taskbar_created_msg != 0 && msg == taskbar_created_msg {
+        if let Ok(mut state) = cell.try_borrow_mut() {
+            state.tray = None;
+        }
+        let recreated = TrayIcon::new(hwnd).ok();
+        if let Ok(mut state) = cell.try_borrow_mut() {
+            state.tray = recreated;
+        }
+        return LRESULT(0);
+    }
+
+    match msg {
+        WM_HOTKEY => {
+            match wparam.0 as i32 {
+                HOTKEY_ID_CAPTURE => trigger_capture(hwnd, cell),
+                HOTKEY_ID_PIN => trigger_pin_clipboard(cell),
+                HOTKEY_ID_SCROLL => trigger_scroll_capture(hwnd, cell),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_ICON => {
+            let event = (lparam.0 & 0xFFFF) as u32;
+            match event {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => trigger_capture(hwnd, cell),
+                WM_RBUTTONUP | WM_CONTEXTMENU => {
+                    let has_tray = cell
+                        .try_borrow()
+                        .map(|s| s.tray.is_some())
+                        .unwrap_or(false);
+                    if has_tray {
+                        tray::show_tray_context_menu(hwnd);
+                    }
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let cmd = (wparam.0 & 0xFFFF) as u32;
+            match cmd {
+                IDM_CAPTURE => trigger_capture(hwnd, cell),
+                IDM_SCROLL_CAPTURE => trigger_scroll_capture(hwnd, cell),
+                IDM_PIN_CLIPBOARD => trigger_pin_clipboard(cell),
+                IDM_DISABLE_CLICKTHROUGH => {
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        state.pin_manager.disable_all_click_through();
+                    }
+                }
+                IDM_CLOSE_ALL_PINS => {
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        state.pin_manager.close_all();
+                    }
+                }
+                IDM_AUTOSTART => toggle_autostart(hwnd),
+                IDM_OPEN_CONFIG => open_config_file(hwnd, cell),
+                IDM_RELOAD_CONFIG => reload_config_and_hotkeys(hwnd, cell),
+                IDM_CHECK_UPDATE => trigger_check_for_updates(hwnd, cell),
+                IDM_EXIT => {
+                    let _ = DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_PIN_TEXT_REQUEST => {
+            trigger_pin_ocr_text(cell);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            tray::unregister_app_hotkeys(hwnd);
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.shutting_down.store(true, Ordering::Release);
+                state.pin_manager.close_all();
+                state.tray = None;
+            }
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn main() {
+    // Wait for a replaced previous instance to exit and clean up any leftover `.old` binary
+    // before acquiring the single-instance mutex.
+    updater::cleanup_old_binary_and_wait_arg();
+
+    // Enable Per-Monitor DPI Awareness v2 before creating any windows.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    let _com = ComGuard::init();
+
+    // Enforce single running instance.
+    let Some(_instance_guard) = SingleInstanceGuard::acquire() else {
+        return;
+    };
+
+    let cfg = AppConfig::load_or_default();
+    if !config::config_path().exists() {
+        let _ = cfg.save();
+    }
+
+    let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(controller_wnd_proc),
+        hInstance: hinstance.into(),
+        lpszClassName: CONTROLLER_WINDOW_CLASS,
+        ..Default::default()
+    };
+    if unsafe { RegisterClassExW(&wc) } == 0 {
+        return;
+    }
+
+    let taskbar_created_msg = tray::register_taskbar_created_message();
+    let shutting_down = Arc::new(AtomicBool::new(false));
+
+    let state = Box::new(RefCell::new(ControllerState {
+        config: cfg.clone(),
+        tray: None,
+        pin_manager: PinManager::new(),
+        in_capture: false,
+        update_in_progress: false,
+        shutting_down: Arc::clone(&shutting_down),
+        taskbar_created_msg,
+    }));
+    let state_ptr = Box::into_raw(state);
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            CONTROLLER_WINDOW_CLASS,
+            w!("Jietu"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            HWND::default(),
+            None,
+            hinstance,
+            Some(state_ptr as *const c_void),
+        )
+    };
+
+    let hwnd = match hwnd {
+        Ok(h) if !h.is_invalid() => h,
+        _ => {
+            unsafe { drop(Box::from_raw(state_ptr)) };
+            return;
+        }
+    };
+
+    // Attach system tray icon, bind pin owner HWND, and register global hotkeys.
+    unsafe {
+        let cell = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<ControllerState>);
+        if let Ok(mut st) = cell.try_borrow_mut() {
+            st.pin_manager.set_owner(hwnd);
+            if let Ok(icon) = TrayIcon::new(hwnd) {
+                st.tray = Some(icon);
+            }
+        }
+    }
+    register_hotkeys_with_feedback(hwnd, &cfg, false);
+
+    if cfg.auto_check_updates && has_update_source(&cfg) {
+        spawn_silent_startup_update_check(hwnd, cfg.clone(), shutting_down);
+    }
+
+    let mut msg = MSG::default();
+    while unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 } {
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_release_notes_handles_empty_short_and_multibyte_text() {
+        assert_eq!(truncate_release_notes("   ", 10), "");
+        assert_eq!(truncate_release_notes("Hello", 10), "Hello");
+        assert_eq!(truncate_release_notes("1234567890", 10), "1234567890");
+        assert_eq!(truncate_release_notes("12345678901", 10), "1234567890...");
+        assert_eq!(
+            truncate_release_notes("新增自动更新功能与性能优化", 6),
+            "新增自动更新..."
+        );
+    }
+
+    #[test]
+    fn format_update_available_prompt_includes_versions_and_notes() {
+        let info = UpdateInfo {
+            version: "1.1.0".to_string(),
+            notes: "修复若干问题".to_string(),
+            download_url: "https://example.com/jietu.exe".to_string(),
+            sha256_url: None,
+            sha256_hex: None,
+            html_url: "https://example.com/releases/v1.1.0".to_string(),
+        };
+        let prompt = format_update_available_prompt(&info, "1.0.0");
+        assert!(prompt.contains("v1.1.0"));
+        assert!(prompt.contains("v1.0.0"));
+        assert!(prompt.contains("修复若干问题"));
+        assert!(prompt.contains("是否立即下载并自动更新重启？"));
+    }
+
+    #[test]
+    fn has_update_source_checks_repo_or_manifest_url() {
+        let mut cfg = AppConfig::default();
+        cfg.update_repo.clear();
+        cfg.update_manifest_url.clear();
+        assert!(!has_update_source(&cfg));
+        cfg.update_repo = "  ".to_string();
+        assert!(!has_update_source(&cfg));
+        cfg.update_repo = "owner/jietu".to_string();
+        assert!(has_update_source(&cfg));
+        cfg.update_repo.clear();
+        cfg.update_manifest_url = "https://example.com/latest.json".to_string();
+        assert!(has_update_source(&cfg));
+    }
+}

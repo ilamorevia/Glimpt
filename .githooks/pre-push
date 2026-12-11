@@ -1,0 +1,30 @@
+#!/bin/sh
+# Block direct pushes (including force pushes and deletions) to `refs/heads/main`.
+
+set -eu
+
+if [ "${ALLOW_MAIN_PUSH:-0}" = "1" ]; then
+    exit 0
+fi
+
+blocked=0
+while IFS=' ' read -r local_ref local_sha remote_ref remote_sha || [ -n "${remote_ref:-}" ]; do
+    if [ "${remote_ref:-}" = "refs/heads/main" ]; then
+        blocked=1
+    fi
+done
+
+if [ "$blocked" -eq 1 ]; then
+    echo "================================================================" >&2
+    echo "[BLOCKED] 禁止直接向远端 main 分支推送（含强推或删除）！" >&2
+    echo "[BLOCKED] Direct pushes to 'refs/heads/main' are blocked." >&2
+    echo "" >&2
+    echo "请将变更推送到功能分支并通过 Pull Request 合并至 main：" >&2
+    echo "  git push -u origin <your-branch>" >&2
+    echo "" >&2
+    echo "如需紧急维护放行，可显式设置环境变量：ALLOW_MAIN_PUSH=1" >&2
+    echo "================================================================" >&2
+    exit 1
+fi
+
+exit 0

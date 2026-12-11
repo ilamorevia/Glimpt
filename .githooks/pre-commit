@@ -1,0 +1,22 @@
+#!/bin/sh
+# Block direct commits to the protected `main` branch.
+
+set -eu
+
+branch="$(git symbolic-ref --short HEAD 2>/dev/null || true)"
+
+if [ "$branch" = "main" ] && [ "${ALLOW_MAIN_COMMIT:-0}" != "1" ]; then
+    echo "================================================================" >&2
+    echo "[BLOCKED] 禁止直接向 main 分支提交代码！" >&2
+    echo "[BLOCKED] Direct commits to 'main' are blocked by repository policy." >&2
+    echo "" >&2
+    echo "请先创建功能或修复分支，再提交并提 Pull Request：" >&2
+    echo "  git checkout -b feat/<your-feature>" >&2
+    echo "  git checkout -b fix/<your-fix>" >&2
+    echo "" >&2
+    echo "如需紧急维护放行，可显式设置环境变量：ALLOW_MAIN_COMMIT=1" >&2
+    echo "================================================================" >&2
+    exit 1
+fi
+
+exit 0

@@ -1,0 +1,14 @@
+# Build artifacts & local machine Cargo config
+target/
+.cargo/
+
+# Self-updater staging / rollback binaries
+*.old
+*.new
+
+# Debug symbols
+*.pdb
+
+# OS metadata
+.DS_Store
+Thumbs.db
