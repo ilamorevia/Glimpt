@@ -144,14 +144,14 @@ struct ControllerState {
     tray: Option<TrayIcon>,
     pin_manager: PinManager,
     in_capture: bool,
-    last_capture: Option<Rc<CapturedImage>>,
+    last_capture: Option<PinImage>,
     update_in_progress: bool,
     shutting_down: Arc<AtomicBool>,
     taskbar_created_msg: u32,
 }
 
 impl ControllerState {
-    fn finish_capture(&mut self, delivered: Option<Rc<CapturedImage>>) {
+    fn finish_capture(&mut self, delivered: Option<PinImage>) {
         self.in_capture = false;
         // 只保留本次运行最后一次成功输出的图像；取消、失败、OCR 和取色均不替换它。
         if let Some(image) = delivered {
@@ -576,26 +576,93 @@ fn handle_update_apply_done(hwnd: HWND) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CaptureMode {
     Standard,
     Scrolling,
 }
 
-fn run_capture(hwnd: HWND, mode: CaptureMode, cfg: &AppConfig) -> Option<CaptureOutput> {
+// 贴图比例取决于实际输出方式，不能凭图片纵横比或最初按的是 F1 还是 F2 推断。
+#[derive(Clone)]
+struct PinImage {
+    image: Rc<CapturedImage>,
+    mode: CaptureMode,
+}
+
+impl PinImage {
+    fn standard(image: Rc<CapturedImage>) -> Self {
+        Self {
+            image,
+            mode: CaptureMode::Standard,
+        }
+    }
+}
+
+fn deliver_capture(
+    hwnd: HWND,
+    cfg: &AppConfig,
+    output: CaptureOutput,
+    mode: CaptureMode,
+) -> Result<Option<Rc<CapturedImage>>, String> {
+    output.deliver(
+        cfg.jpeg_quality,
+        || tray::show_save_image_dialog(hwnd, &cfg.default_save_format),
+        |image| clipboard::copy_image_to_clipboard(hwnd, image),
+        |image, x, y| {
+            with_controller_state(hwnd, |cell| {
+                let mut state = cell.try_borrow_mut().map_err(|e| e.to_string())?;
+                match mode {
+                    CaptureMode::Standard => state.pin_manager.create_pin(image, x, y, cfg),
+                    CaptureMode::Scrolling => state.pin_manager.create_scroll_pin(image, x, y, cfg),
+                }
+            })
+            .ok_or_else(|| "截图窗口已关闭".to_string())?
+        },
+    )
+}
+
+fn run_capture(hwnd: HWND, mode: CaptureMode, cfg: &AppConfig) -> Option<PinImage> {
     let detector = WindowDetector::snapshot(None);
     let screen = capture::capture_virtual_screen().ok()?;
     let action = match mode {
-        CaptureMode::Standard => overlay::run_capture_overlay(screen, detector, cfg).ok()?,
+        CaptureMode::Standard => overlay::run_capture_overlay(&screen, &detector, cfg).ok()?,
         CaptureMode::Scrolling => OverlayAction::StartScrollCapture {
-            region_screen: overlay::run_scroll_region_selector(screen, detector, cfg).ok()??,
+            region_screen: overlay::run_scroll_region_selector(&screen, &detector, cfg).ok()??,
         },
     };
     match action {
         OverlayAction::Cancelled => None,
-        OverlayAction::Output(output) => Some(output),
+        OverlayAction::Output(output) => {
+            drop(screen);
+            deliver_capture(hwnd, cfg, output, CaptureMode::Standard)
+                .ok()
+                .flatten()
+                .map(PinImage::standard)
+        }
         OverlayAction::StartScrollCapture { region_screen } => {
-            match scroll::run_scroll_capture(region_screen, cfg) {
-                Ok(output) => Some(output),
+            // 先由长截图会话执行输出，失败时仍能使用原来的拼接基准和预览。
+            let suspended = scroll::suspend_conflicts(hwnd, cfg);
+            let result = scroll::run_scroll_capture(
+                region_screen,
+                detector.top_windows(),
+                screen,
+                |output| deliver_capture(hwnd, cfg, output, CaptureMode::Scrolling),
+            );
+            if suspended {
+                // 会话中可能从托盘重载过配置，恢复时以当前配置为准。
+                let current = with_controller_state(hwnd, |cell| {
+                    cell.try_borrow().ok().map(|state| state.config.clone())
+                });
+                if let Some(Some(current)) = current {
+                    tray::unregister_app_hotkeys(hwnd);
+                    register_hotkeys_with_feedback(hwnd, &current, None);
+                }
+            }
+            match result {
+                Ok(output) => output.map(|image| PinImage {
+                    image,
+                    mode: CaptureMode::Scrolling,
+                }),
                 Err(err) => {
                     tray::show_balloon_tip(
                         hwnd,
@@ -614,6 +681,7 @@ fn run_capture(hwnd: HWND, mode: CaptureMode, cfg: &AppConfig) -> Option<Capture
             image,
             auto_translate,
         } => {
+            drop(screen);
             let text = match ocr::recognize_image(&image, &cfg.ocr_language) {
                 Ok(t) if !t.trim().is_empty() => t,
                 Ok(_) => "未识别到文字".to_string(),
@@ -642,20 +710,7 @@ fn trigger_capture(hwnd: HWND, mode: CaptureMode) {
     };
 
     // 选区、滚动和另存为都会处理嵌套消息，保持截图标记但不跨消息循环借用控制器。
-    let delivered = run_capture(hwnd, mode, &cfg).and_then(|output| {
-        output.deliver(
-            cfg.jpeg_quality,
-            || tray::show_save_image_dialog(hwnd, &cfg.default_save_format),
-            |image| clipboard::copy_image_to_clipboard(hwnd, image),
-            |image, x, y| {
-                with_controller_state(hwnd, |cell| {
-                    let mut state = cell.try_borrow_mut().map_err(|e| e.to_string())?;
-                    state.pin_manager.create_pin(image, x, y, &cfg)
-                })
-                .ok_or_else(|| "capture window closed".to_string())?
-            },
-        )
-    });
+    let delivered = run_capture(hwnd, mode, &cfg);
 
     with_controller_state(hwnd, |cell| {
         if let Ok(mut state) = cell.try_borrow_mut() {
@@ -671,22 +726,25 @@ fn trigger_pin_ocr_text(cell: &RefCell<ControllerState>) {
     let Ok(img) = pin::render_text_to_pin_image(&text) else {
         return;
     };
-    pin_at_cursor(cell, Rc::new(img));
+    pin_at_cursor(cell, PinImage::standard(Rc::new(img)));
 }
 
-fn pin_at_cursor(cell: &RefCell<ControllerState>, img: Rc<CapturedImage>) {
+fn pin_at_cursor(cell: &RefCell<ControllerState>, pin: PinImage) {
     let mut pt = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut pt);
     }
-    let screen_x = pt.x - (img.width as i32) / 2;
-    let screen_y = pt.y - (img.height as i32) / 2;
-
     if let Ok(mut state) = cell.try_borrow_mut() {
         let st = &mut *state;
-        let _ = st
-            .pin_manager
-            .create_pin(img, screen_x, screen_y, &st.config);
+        let img = pin.image;
+        let _ = match pin.mode {
+            CaptureMode::Standard => {
+                let x = pt.x - (img.width as i32) / 2;
+                let y = pt.y - (img.height as i32) / 2;
+                st.pin_manager.create_pin(img, x, y, &st.config)
+            }
+            CaptureMode::Scrolling => st.pin_manager.create_scroll_pin(img, pt.x, pt.y, &st.config),
+        };
     }
 }
 
@@ -719,7 +777,7 @@ fn select_pin_image(
     source: PinSource,
     read_image: impl FnOnce() -> Result<Option<CapturedImage>, String>,
     read_text: impl FnOnce() -> Result<Option<String>, String>,
-) -> Option<Rc<CapturedImage>> {
+) -> Option<PinImage> {
     {
         let state = cell.try_borrow().ok()?;
         // 截图过程中不弹出旧贴图，避免滚动采集把它拼进长图。
@@ -727,15 +785,18 @@ fn select_pin_image(
             return None;
         }
         if let (PinSource::LatestOrClipboard, Some(image)) = (source, &state.last_capture) {
-            return Some(Rc::clone(image));
+            return Some(image.clone());
         }
     }
     // 读取剪贴板前释放控制器借用。遇到同时含有图文的内容时优先贴出图片。
     if let Ok(Some(image)) = read_image() {
-        return Some(Rc::new(image));
+        return Some(PinImage::standard(Rc::new(image)));
     }
     let text = read_text().ok()??;
-    pin::render_text_to_pin_image(&text).ok().map(Rc::new)
+    pin::render_text_to_pin_image(&text)
+        .ok()
+        .map(Rc::new)
+        .map(PinImage::standard)
 }
 
 fn trigger_pin(cell: &RefCell<ControllerState>, source: PinSource) {
@@ -1073,25 +1134,36 @@ mod tests {
             )
         };
         let first = Rc::new(sample_image(1));
-        cell.borrow_mut().finish_capture(Some(Rc::clone(&first)));
-        assert!(Rc::ptr_eq(&pin().unwrap(), &first));
+        cell.borrow_mut()
+            .finish_capture(Some(PinImage::standard(Rc::clone(&first))));
+        assert!(Rc::ptr_eq(&pin().unwrap().image, &first));
         cell.borrow_mut().in_capture = true;
         assert!(pin().is_none());
         cell.borrow_mut().finish_capture(None);
-        assert!(Rc::ptr_eq(&pin().unwrap(), &first));
+        assert!(Rc::ptr_eq(&pin().unwrap().image, &first));
 
         let scrolling = Rc::new(sample_image(2048));
-        cell.borrow_mut()
-            .finish_capture(Some(Rc::clone(&scrolling)));
-        assert!(Rc::ptr_eq(&pin().unwrap(), &scrolling));
+        cell.borrow_mut().finish_capture(Some(PinImage {
+            image: Rc::clone(&scrolling),
+            mode: CaptureMode::Scrolling,
+        }));
+        assert!(Rc::ptr_eq(&pin().unwrap().image, &scrolling));
+        assert_eq!(pin().unwrap().mode, CaptureMode::Scrolling);
+        cell.borrow_mut().finish_capture(None);
         let from_menu = select_pin_image(
             &cell,
             PinSource::Clipboard,
             || Ok(Some(sample_image(2))),
             || unreachable!(),
         );
-        assert_eq!(from_menu.unwrap().height, 2);
-        assert!(Rc::ptr_eq(&pin().unwrap(), &scrolling));
+        let menu = from_menu.unwrap();
+        assert_eq!(menu.image.height, 2);
+        assert_eq!(menu.mode, CaptureMode::Standard);
+        assert!(Rc::ptr_eq(&pin().unwrap().image, &scrolling));
+        assert_eq!(pin().unwrap().mode, CaptureMode::Scrolling);
+        cell.borrow_mut()
+            .finish_capture(Some(PinImage::standard(Rc::new(sample_image(2048)))));
+        assert_eq!(pin().unwrap().mode, CaptureMode::Standard);
     }
 
     #[test]
@@ -1103,7 +1175,7 @@ mod tests {
             || Ok(Some(sample_image(3))),
             || unreachable!(),
         );
-        assert_eq!(image.as_deref(), Some(&sample_image(3)));
+        assert_eq!(*image.unwrap().image, sample_image(3));
         let card = select_pin_image(
             &cell,
             PinSource::LatestOrClipboard,
@@ -1111,7 +1183,7 @@ mod tests {
             || Ok(Some("剪贴板文字".into())),
         )
         .unwrap();
-        assert!(card.width > 1 && card.height > 1);
+        assert!(card.image.width > 1 && card.image.height > 1);
         assert!(select_pin_image(
             &cell,
             PinSource::LatestOrClipboard,
@@ -1133,7 +1205,7 @@ mod tests {
         let _com = ComGuard::init();
         let cell = RefCell::new(ControllerState::default());
         cell.borrow_mut()
-            .finish_capture(Some(Rc::new(sample_image(16))));
+            .finish_capture(Some(PinImage::standard(Rc::new(sample_image(16)))));
         for expected in 1..=2 {
             trigger_pin(&cell, PinSource::LatestOrClipboard);
             assert_eq!(cell.borrow().pin_manager.count(), expected);

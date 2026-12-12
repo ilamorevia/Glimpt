@@ -43,8 +43,11 @@ pub struct AppConfig {
     pub translate_target_lang: String,
     pub translate_api_url: String,
     pub translate_api_key: String,
-    pub scroll_max_frames: usize,
-    pub scroll_delay_ms: u32,
+    // 旧版自动滚动配置仅供兼容读写。新配置不生成这两项，手动采集不按帧数或滚轮间隔停止。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scroll_max_frames: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scroll_delay_ms: Option<u32>,
     pub update_repo: String,
     pub update_manifest_url: String,
     pub auto_check_updates: bool,
@@ -78,8 +81,8 @@ impl Default for AppConfig {
             translate_target_lang: "auto".to_string(),
             translate_api_url: String::new(),
             translate_api_key: String::new(),
-            scroll_max_frames: 30,
-            scroll_delay_ms: 260,
+            scroll_max_frames: None,
+            scroll_delay_ms: None,
             update_repo: String::new(),
             update_manifest_url: String::new(),
             auto_check_updates: false,
@@ -372,8 +375,10 @@ mod tests {
         assert_eq!(cfg.translate_target_lang, "auto");
         assert_eq!(cfg.translate_api_url, "");
         assert_eq!(cfg.translate_api_key, "");
-        assert_eq!(cfg.scroll_max_frames, 30);
-        assert_eq!(cfg.scroll_delay_ms, 260);
+        assert_eq!(cfg.scroll_max_frames, None);
+        assert_eq!(cfg.scroll_delay_ms, None);
+        let toml = toml::to_string(&cfg).unwrap();
+        assert!(!toml.contains("scroll_max_frames") && !toml.contains("scroll_delay_ms"));
         assert!(cfg.update_repo.is_empty());
         assert_eq!(cfg.update_manifest_url, "");
         assert!(!cfg.auto_check_updates);
@@ -390,8 +395,8 @@ mod tests {
             translate_target_lang: "en".to_string(),
             translate_api_url: "https://api.example.com/v1/chat/completions".to_string(),
             translate_api_key: "secret-key".to_string(),
-            scroll_max_frames: 45,
-            scroll_delay_ms: 320,
+            scroll_max_frames: Some(45),
+            scroll_delay_ms: Some(320),
             update_repo: "owner/glimpt".to_string(),
             update_manifest_url: "https://example.com/glimpt/latest.json".to_string(),
             auto_check_updates: true,
@@ -425,8 +430,8 @@ mod tests {
         assert_eq!(partial.translate_target_lang, "auto");
         assert_eq!(partial.translate_api_url, "");
         assert_eq!(partial.translate_api_key, "");
-        assert_eq!(partial.scroll_max_frames, 30);
-        assert_eq!(partial.scroll_delay_ms, 260);
+        assert_eq!(partial.scroll_max_frames, None);
+        assert_eq!(partial.scroll_delay_ms, None);
         assert!(partial.update_repo.is_empty());
         assert_eq!(partial.update_manifest_url, "");
         assert!(!partial.auto_check_updates);

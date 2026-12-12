@@ -16,24 +16,26 @@ pub enum CaptureOutput {
 }
 
 impl CaptureOutput {
-    /// 只执行选中的输出操作；返回成功交付的图像，取消或失败时返回 `None`。
+    /// 只执行选中的输出操作；返回成功交付的图像。取消返回 `Ok(None)`，写入失败保留错误供重试提示。
     /// 直接贴图时，窗口与最近截图共享同一份像素，避免复制整张长图。
-    #[must_use]
     pub fn deliver(
         self,
         jpeg_quality: u8,
         choose_path: impl FnOnce() -> Option<PathBuf>,
         copy: impl FnOnce(&CapturedImage) -> Result<(), String>,
         pin: impl FnOnce(Rc<CapturedImage>, i32, i32) -> Result<(), String>,
-    ) -> Option<Rc<CapturedImage>> {
+    ) -> Result<Option<Rc<CapturedImage>>, String> {
         let image = match self {
-            Self::Cancelled => return None,
+            Self::Cancelled => return Ok(None),
             Self::SaveToFile(image) => {
-                tray::save_image_to_file(&image, &choose_path()?, jpeg_quality).ok()?;
+                let Some(path) = choose_path() else {
+                    return Ok(None);
+                };
+                tray::save_image_to_file(&image, &path, jpeg_quality)?;
                 image
             }
             Self::CopyToClipboard(image) => {
-                copy(&image).ok()?;
+                copy(&image)?;
                 image
             }
             Self::PinToScreen {
@@ -42,11 +44,11 @@ impl CaptureOutput {
                 screen_y,
             } => {
                 let image = Rc::new(image);
-                pin(Rc::clone(&image), screen_x, screen_y).ok()?;
-                return Some(image);
+                pin(Rc::clone(&image), screen_x, screen_y)?;
+                return Ok(Some(image));
             }
         };
-        Some(Rc::new(image))
+        Ok(Some(Rc::new(image)))
     }
 }
 
@@ -78,11 +80,11 @@ mod tests {
                 |_, _, _| unreachable!(),
             )
         };
-        assert_eq!(save(Some(path.clone())).as_deref(), Some(&pixel()));
+        assert_eq!(save(Some(path.clone())).unwrap().as_deref(), Some(&pixel()));
         let saved = CapturedImage::decode_png(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved.bgra, pixel().bgra);
-        assert!(save(None).is_none());
-        assert!(save(Some(dir.clone())).is_none());
+        assert_eq!(save(None), Ok(None));
+        assert!(save(Some(dir.clone())).is_err());
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
     }
@@ -99,7 +101,11 @@ mod tests {
                 },
                 |_, _, _| unreachable!(),
             );
-            assert_eq!(copied.as_deref(), delivered.then_some(&pixel()));
+            assert_eq!(copied.is_ok(), delivered);
+            assert_eq!(
+                copied.ok().flatten().as_deref(),
+                delivered.then_some(&pixel())
+            );
         }
     }
 
@@ -123,8 +129,8 @@ mod tests {
                     result
                 },
             );
-            assert_eq!(pinned.is_some(), delivered);
-            if let Some(image) = pinned {
+            assert_eq!(pinned.is_ok(), delivered);
+            if let Ok(Some(image)) = pinned {
                 assert!(Rc::ptr_eq(&image, &window_image.unwrap()));
             }
         }
@@ -139,6 +145,7 @@ mod tests {
                 |_| unreachable!(),
                 |_, _, _| unreachable!(),
             )
+            .unwrap()
             .is_none());
     }
 }

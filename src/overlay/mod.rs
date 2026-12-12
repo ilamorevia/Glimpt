@@ -91,7 +91,7 @@ use crate::win_detect::WindowDetector;
 const CARET_TIMER_ID: usize = 1;
 const CARET_BLINK_MS: u32 = 500;
 const HANDLE_HIT_PAD: i32 = 3;
-const SCROLL_SELECT_BANNER_HINT: &str = "请框选需要滚动长截图的区域（按 Esc 取消）";
+const SCROLL_SELECT_BANNER_HINT: &str = "请框选同一窗口内的内容，然后手动上下滚动（Esc 取消）";
 
 /// Result returned when the capture overlay session finishes.
 pub enum OverlayAction {
@@ -118,9 +118,9 @@ enum DragMode {
 
 struct OverlayController<'a> {
     hwnd: HWND,
-    screen: CapturedImage,
+    screen: &'a CapturedImage,
     screen_bounds: RectI,
-    detector: WindowDetector,
+    detector: &'a WindowDetector,
     config: &'a AppConfig,
     renderer: Option<D2DRenderer>,
     bg_bitmap: Option<ID2D1Bitmap>,
@@ -148,8 +148,8 @@ struct OverlayController<'a> {
 
 impl<'a> OverlayController<'a> {
     fn new(
-        screen: CapturedImage,
-        detector: WindowDetector,
+        screen: &'a CapturedImage,
+        detector: &'a WindowDetector,
         config: &'a AppConfig,
         scroll_select_mode: bool,
     ) -> Self {
@@ -200,7 +200,7 @@ impl<'a> OverlayController<'a> {
 
     fn init_renderer(&mut self) -> Result<(), String> {
         let renderer = D2DRenderer::new(self.hwnd, self.screen.width, self.screen.height)?;
-        let bg_bitmap = renderer.create_bitmap_from_bgra(&self.screen)?;
+        let bg_bitmap = renderer.create_bitmap_from_bgra(self.screen)?;
         self.renderer = Some(renderer);
         self.bg_bitmap = Some(bg_bitmap);
         Ok(())
@@ -1035,7 +1035,7 @@ impl<'a> OverlayController<'a> {
             (self.renderer.as_mut(), self.bg_bitmap.as_ref())
         {
             let state = OverlayRenderState {
-                screen: &self.screen,
+                screen: self.screen,
                 bg_bitmap,
                 config: self.config,
                 hover_rect: self.hover_rect,
@@ -1113,21 +1113,19 @@ impl<'a> OverlayController<'a> {
     }
 }
 
-/// Runs the full-virtual-screen capture overlay modal loop and returns the user's
-/// completed `OverlayAction`.
+/// 在定格桌面上框选和标注；借用原始画面与窗口快照，转长截图时仍可用未叠加工具的首屏。
 pub fn run_capture_overlay(
-    screen: CapturedImage,
-    detector: WindowDetector,
+    screen: &CapturedImage,
+    detector: &WindowDetector,
     config: &AppConfig,
 ) -> Result<OverlayAction, String> {
     run_overlay_internal(screen, detector, config, false)
 }
 
-/// Runs the capture overlay in scroll-region selection mode and returns the chosen
-/// rectangle in virtual-screen coordinates (or `None` if cancelled).
+/// 在原始定格画面上选择手动滚动区域，返回虚拟桌面像素坐标；取消时返回 `None`。
 pub fn run_scroll_region_selector(
-    screen: CapturedImage,
-    detector: WindowDetector,
+    screen: &CapturedImage,
+    detector: &WindowDetector,
     config: &AppConfig,
 ) -> Result<Option<RectI>, String> {
     match run_overlay_internal(screen, detector, config, true)? {
@@ -1137,8 +1135,8 @@ pub fn run_scroll_region_selector(
 }
 
 fn run_overlay_internal(
-    screen: CapturedImage,
-    detector: WindowDetector,
+    screen: &CapturedImage,
+    detector: &WindowDetector,
     config: &AppConfig,
     scroll_select_mode: bool,
 ) -> Result<OverlayAction, String> {

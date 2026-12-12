@@ -1,5 +1,6 @@
-//! Always-on-top floating pinned screenshot windows rendered with Direct2D.
+//! 管理 Direct2D 置顶贴图。长截图仅缩放窗口显示，始终与最近截图共享原始像素。
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::ptr;
@@ -27,16 +28,17 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_METRICS,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWCP_ROUNDSMALL, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
-    DrawTextW, EndPaint, GdiFlush, InvalidateRect, SelectObject, SetBkMode, SetTextColor,
-    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_EDITCONTROL, DT_EXPANDTABS,
-    DT_LEFT, DT_NOPREFIX, DT_TOP, DT_WORDBREAK, FF_SWISS, FW_NORMAL, HBITMAP, HDC, HFONT, HGDIOBJ,
-    OUT_TT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+    DrawTextW, EndPaint, GdiFlush, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, SelectObject,
+    SetBkMode, SetTextColor, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT,
+    DT_EDITCONTROL, DT_EXPANDTABS, DT_LEFT, DT_NOPREFIX, DT_TOP, DT_WORDBREAK, FF_SWISS, FW_NORMAL,
+    HBITMAP, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_TT_PRECIS,
+    PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -45,17 +47,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW,
-    RegisterClassExW, SendMessageW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS, CS_DROPSHADOW, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, HWND_TOPMOST, IDC_SIZEALL, LWA_ALPHA, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TPM_TOPALIGN, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN,
-    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, KillTimer,
+    LoadCursorW, RegisterClassExW, SendMessageW, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, CS_DBLCLKS, CS_DROPSHADOW,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, HWND_TOPMOST, IDC_SIZEALL, LWA_ALPHA,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE,
+    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::config::{self, AppConfig};
@@ -88,6 +90,48 @@ const MAX_OPACITY: f32 = 1.0;
 const MIN_WINDOW_DIM: i32 = 16;
 
 static REGISTER_CLASS_ONCE: Once = Once::new();
+
+#[derive(Clone, Copy)]
+struct PinLayout {
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    scale: f32,
+}
+
+impl PinLayout {
+    fn original(width: u32, height: u32, left: i32, top: i32) -> Self {
+        Self {
+            left,
+            top,
+            width: (width as i32).max(MIN_WINDOW_DIM),
+            height: (height as i32).max(MIN_WINDOW_DIM),
+            scale: 1.0,
+        }
+    }
+
+    fn fit_scroll(width: u32, height: u32, center: POINT, work: RECT) -> Result<Self, String> {
+        let available_w = work.right - work.left;
+        // 先取整再求比例，避免像素取整后超过工作区高度的 85%。
+        let available_h = (work.bottom - work.top) * 85 / 100;
+        if available_w < MIN_WINDOW_DIM || available_h < MIN_WINDOW_DIM {
+            return Err("显示器工作区过小，无法放置长图".to_string());
+        }
+        let scale = (available_w as f32 / width.max(1) as f32)
+            .min(available_h as f32 / height.max(1) as f32)
+            .min(1.0);
+        let width = ((width as f32 * scale).round() as i32).clamp(MIN_WINDOW_DIM, available_w);
+        let height = ((height as f32 * scale).round() as i32).clamp(MIN_WINDOW_DIM, available_h);
+        Ok(Self {
+            left: (center.x - width / 2).clamp(work.left, work.right - width),
+            top: (center.y - height / 2).clamp(work.top, work.bottom - height),
+            width,
+            height,
+            scale,
+        })
+    }
+}
 
 /// Manages all active always-on-top pinned screenshot windows.
 pub struct PinManager {
@@ -149,6 +193,41 @@ impl PinManager {
         screen_y: i32,
         config: &AppConfig,
     ) -> Result<(), String> {
+        let layout = PinLayout::original(img.width, img.height, screen_x, screen_y);
+        self.create_window(img, layout, config)
+    }
+
+    /// 以虚拟桌面像素坐标为中心贴出长图。直接贴图传选区中心，F3 传鼠标位置。
+    /// 在锚点所在显示器的工作区内等比缩小；查询工作区或首帧绘制失败时不留空窗口。
+    pub fn create_scroll_pin(
+        &mut self,
+        img: Rc<CapturedImage>,
+        center_x: i32,
+        center_y: i32,
+        config: &AppConfig,
+    ) -> Result<(), String> {
+        let center = POINT {
+            x: center_x,
+            y: center_y,
+        };
+        let monitor = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            return Err("无法获取贴图所在显示器的工作区".to_string());
+        }
+        let layout = PinLayout::fit_scroll(img.width, img.height, center, info.rcWork)?;
+        self.create_window(img, layout, config)
+    }
+
+    fn create_window(
+        &mut self,
+        img: Rc<CapturedImage>,
+        layout: PinLayout,
+        config: &AppConfig,
+    ) -> Result<(), String> {
         if img.width == 0 || img.height == 0 {
             return Err("cannot pin an empty image".to_string());
         }
@@ -167,32 +246,51 @@ impl PinManager {
         let factory = self.ensure_factory()?;
         let dwrite_factory = self.ensure_dwrite_factory()?;
 
-        let width = (img.width as i32).max(MIN_WINDOW_DIM);
-        let height = (img.height as i32).max(MIN_WINDOW_DIM);
+        let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        // 窗口创建成功前不转交状态，避免 CreateWindowExW 失败时与 WM_NCDESTROY 重复释放。
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                PIN_WINDOW_CLASS,
+                w!("Glimpt Pin"),
+                WS_POPUP,
+                layout.left,
+                layout.top,
+                layout.width,
+                layout.height,
+                HWND::default(),
+                None,
+                hinstance,
+                None,
+            )
+        }
+        .map_err(|e| format!("创建贴图窗口失败：{e}"))?;
 
-        let state = Box::new(RefCell::new(PinWindowState {
-            hwnd: HWND::default(),
+        let mut state = PinWindowState {
+            hwnd,
             owner_hwnd: self.owner_hwnd,
             config: config.clone(),
             registry: Rc::clone(&self.windows),
             factory,
             dwrite_factory,
             render_target: None,
-            bitmap: None,
+            strips: Vec::new(),
             border_brush: None,
             hud_bg_brush: None,
             hud_text_brush: None,
             hud_text_format: None,
             hud_text: None,
             image: img,
-            scale: 1.0,
+            initial_scale: layout.scale,
+            zoom_limits: (MIN_SCALE, MAX_SCALE),
+            scale: layout.scale,
             opacity: 1.0,
             rotation_quarters: 0,
             flip_h: false,
             flip_v: false,
             click_through: false,
             collapsed: false,
-            pre_collapse_scale: 1.0,
+            pre_collapse_scale: layout.scale,
             is_focused: false,
             zoom_step: config.pin_zoom_step.clamp(0.02, 0.5),
             opacity_step: config.pin_opacity_step.clamp(0.02, 0.5),
@@ -201,42 +299,7 @@ impl PinManager {
             dragging: false,
             drag_offset_x: 0,
             drag_offset_y: 0,
-        }));
-
-        let state_ptr = Box::into_raw(state);
-        let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
-
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
-                PIN_WINDOW_CLASS,
-                w!("Glimpt Pin"),
-                WS_POPUP,
-                screen_x,
-                screen_y,
-                width,
-                height,
-                HWND::default(),
-                None,
-                hinstance,
-                Some(state_ptr as *const core::ffi::c_void),
-            )
         };
-
-        let hwnd = match hwnd {
-            Ok(h) if !h.is_invalid() => h,
-            Ok(_) => {
-                unsafe { drop(Box::from_raw(state_ptr)) };
-                return Err("CreateWindowExW returned invalid HWND for pin window".to_string());
-            }
-            Err(e) => {
-                unsafe { drop(Box::from_raw(state_ptr)) };
-                return Err(format!("CreateWindowExW failed for pin window: {e}"));
-            }
-        };
-
-        self.windows.borrow_mut().push(hwnd);
-
         unsafe {
             let pref = DWMWCP_ROUNDSMALL;
             let _ = DwmSetWindowAttribute(
@@ -245,8 +308,28 @@ impl PinManager {
                 (&pref as *const _) as *const core::ffi::c_void,
                 size_of::<u32>() as u32,
             );
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            // 在确认交付前同步创建位图并执行首帧，显存不足或设备错误必须反馈给截图会话。
+            let first_frame = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)
+                .map_err(|e| format!("初始化贴图窗口失败：{e}"))
+                .and_then(|()| state.render());
+            if let Err(err) = first_frame {
+                let _ = DestroyWindow(hwnd);
+                return Err(err);
+            }
+
+            let state_ptr = Box::into_raw(Box::new(RefCell::new(state)));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+            if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != state_ptr as isize {
+                drop(Box::from_raw(state_ptr));
+                let _ = DestroyWindow(hwnd);
+                return Err("贴图窗口状态初始化失败".to_string());
+            }
+            self.windows.borrow_mut().push(hwnd);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if !IsWindowVisible(hwnd).as_bool() {
+                let _ = DestroyWindow(hwnd);
+                return Err("无法显示贴图窗口".to_string());
+            }
             let _ = InvalidateRect(hwnd, None, false);
         }
 
@@ -310,6 +393,37 @@ fn ensure_pin_window_class() -> Result<(), String> {
     }
 }
 
+struct BitmapStrip {
+    bitmap: ID2D1Bitmap,
+    bounds: D2D_RECT_F,
+}
+
+// 采集的长图已经不透明，直接上传原始字节。仅有半透明像素的贴图需要另分配预乘缓冲。
+fn premultiplied_bgra(pixels: &[u8]) -> Cow<'_, [u8]> {
+    if pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255) {
+        return Cow::Borrowed(pixels);
+    }
+    let mut result = pixels.to_vec();
+    for px in result.as_chunks_mut::<4>().0 {
+        let alpha = u16::from(px[3]);
+        for channel in &mut px[..3] {
+            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+        }
+    }
+    Cow::Owned(result)
+}
+
+fn zoom_limits(initial: f32, long_side: u32, device_limit: u32) -> (f32, f32) {
+    if initial >= 1.0 {
+        return (MIN_SCALE, MAX_SCALE);
+    }
+    // 纵向长图初始比例可能低于普通贴图的 10% 下限。允许继续缩小，
+    // 放大时则要避免窗口超过 Direct2D 可创建的单个渲染目标尺寸。
+    let min = MIN_SCALE.min(initial / 2.0);
+    let max = (device_limit as f32 / long_side as f32).clamp(initial, MAX_SCALE);
+    (min, max)
+}
+
 struct PinWindowState {
     hwnd: HWND,
     owner_hwnd: HWND,
@@ -318,13 +432,15 @@ struct PinWindowState {
     factory: ID2D1Factory,
     dwrite_factory: IDWriteFactory,
     render_target: Option<ID2D1HwndRenderTarget>,
-    bitmap: Option<ID2D1Bitmap>,
+    strips: Vec<BitmapStrip>,
     border_brush: Option<ID2D1SolidColorBrush>,
     hud_bg_brush: Option<ID2D1SolidColorBrush>,
     hud_text_brush: Option<ID2D1SolidColorBrush>,
     hud_text_format: Option<IDWriteTextFormat>,
     hud_text: Option<String>,
     image: Rc<CapturedImage>,
+    initial_scale: f32,
+    zoom_limits: (f32, f32),
     scale: f32,
     opacity: f32,
     rotation_quarters: u8,
@@ -344,6 +460,16 @@ struct PinWindowState {
 }
 
 impl PinWindowState {
+    fn client_size(&self) -> Result<(u32, u32), String> {
+        let mut rc = RECT::default();
+        unsafe { GetClientRect(self.hwnd, &mut rc) }
+            .map_err(|e| format!("获取贴图显示区域失败：{e}"))?;
+        if rc.right <= rc.left || rc.bottom <= rc.top {
+            return Err("贴图显示区域为空".to_string());
+        }
+        Ok(((rc.right - rc.left) as u32, (rc.bottom - rc.top) as u32))
+    }
+
     fn effective_base_size(&self) -> (u32, u32) {
         if self.rotation_quarters % 2 == 1 {
             (self.image.height, self.image.width)
@@ -373,7 +499,7 @@ impl PinWindowState {
     fn toggle_collapse_state(&mut self) -> (i32, i32, i32, i32) {
         if self.collapsed {
             self.collapsed = false;
-            self.scale = self.pre_collapse_scale.clamp(MIN_SCALE, MAX_SCALE);
+            self.scale = self.pre_collapse_scale;
             self.show_hud(format!("{}%", (self.scale * 100.0).round() as i32));
         } else {
             self.pre_collapse_scale = self.scale;
@@ -387,7 +513,7 @@ impl PinWindowState {
     }
 
     fn discard_device_resources(&mut self) {
-        self.bitmap = None;
+        self.strips.clear();
         self.border_brush = None;
         self.hud_bg_brush = None;
         self.hud_text_brush = None;
@@ -416,7 +542,7 @@ impl PinWindowState {
         }
 
         if self.render_target.is_some()
-            && self.bitmap.is_some()
+            && !self.strips.is_empty()
             && self.border_brush.is_some()
             && self.hud_bg_brush.is_some()
             && self.hud_text_brush.is_some()
@@ -424,12 +550,7 @@ impl PinWindowState {
             return Ok(());
         }
 
-        let mut rc = RECT::default();
-        unsafe {
-            let _ = GetClientRect(self.hwnd, &mut rc);
-        }
-        let width = (rc.right - rc.left).max(1) as u32;
-        let height = (rc.bottom - rc.top).max(1) as u32;
+        let (width, height) = self.client_size()?;
 
         let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
             r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
@@ -453,20 +574,9 @@ impl PinWindowState {
             rt.SetDpi(96.0, 96.0);
         }
 
-        // Premultiply straight BGRA into a buffer for D2D1_ALPHA_MODE_PREMULTIPLIED.
-        let mut premul = Vec::with_capacity(self.image.bgra.len());
-        for px in self.image.bgra.as_chunks::<4>().0 {
-            let a = px[3] as u16;
-            if a == 255 {
-                premul.extend_from_slice(px);
-            } else if a == 0 {
-                premul.extend_from_slice(&[0, 0, 0, 0]);
-            } else {
-                premul.push(((px[0] as u16 * a + 127) / 255) as u8);
-                premul.push(((px[1] as u16 * a + 127) / 255) as u8);
-                premul.push(((px[2] as u16 * a + 127) / 255) as u8);
-                premul.push(px[3]);
-            }
+        let device_limit = unsafe { rt.GetMaximumBitmapSize() };
+        if self.image.width > device_limit {
+            return Err(format!("贴图宽度超过当前设备上限 {device_limit} px"));
         }
 
         let bmp_props = D2D1_BITMAP_PROPERTIES {
@@ -478,18 +588,37 @@ impl PinWindowState {
             dpiY: 96.0,
         };
 
-        let bitmap = unsafe {
-            rt.CreateBitmap(
-                D2D_SIZE_U {
-                    width: self.image.width,
-                    height: self.image.height,
+        // 部分设备单张位图只支持 4096 或 8192 px，高于该值时按完整行切分，
+        // 各段使用原图坐标绘制，共享同一缩放、旋转和翻转矩阵。
+        let mut strips = Vec::new();
+        let stride = self.image.stride();
+        let mut y = 0;
+        for bytes in self.image.bgra.chunks(stride * device_limit as usize) {
+            let pixels = premultiplied_bgra(bytes);
+            let rows = (bytes.len() / stride) as u32;
+            let bitmap = unsafe {
+                rt.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: self.image.width,
+                        height: rows,
+                    },
+                    Some(pixels.as_ptr().cast()),
+                    stride as u32,
+                    &bmp_props,
+                )
+            }
+            .map_err(|e| format!("创建贴图位图失败：{e}"))?;
+            strips.push(BitmapStrip {
+                bitmap,
+                bounds: D2D_RECT_F {
+                    left: 0.0,
+                    top: y as f32,
+                    right: self.image.width as f32,
+                    bottom: (y + rows) as f32,
                 },
-                Some(premul.as_ptr() as *const core::ffi::c_void),
-                self.image.stride() as u32,
-                &bmp_props,
-            )
+            });
+            y += rows;
         }
-        .map_err(|e| format!("CreateBitmap failed: {e}"))?;
 
         let border_color = D2D1_COLOR_F {
             r: 0.22,
@@ -519,31 +648,28 @@ impl PinWindowState {
             .map_err(|e| format!("CreateSolidColorBrush (hud text) failed: {e}"))?;
 
         self.render_target = Some(rt);
-        self.bitmap = Some(bitmap);
+        self.strips = strips;
+        self.zoom_limits = zoom_limits(
+            self.initial_scale,
+            self.image.width.max(self.image.height),
+            device_limit,
+        );
         self.border_brush = Some(border_brush);
         self.hud_bg_brush = Some(hud_bg_brush);
         self.hud_text_brush = Some(hud_text_brush);
         Ok(())
     }
 
-    fn render(&mut self) {
-        if self.ensure_device_resources().is_err() {
-            return;
-        }
-        let (Some(rt), Some(bitmap), Some(border_brush)) = (
-            self.render_target.as_ref(),
-            self.bitmap.as_ref(),
-            self.border_brush.as_ref(),
-        ) else {
-            return;
+    fn render(&mut self) -> Result<(), String> {
+        self.ensure_device_resources()?;
+        let (Some(rt), Some(border_brush)) =
+            (self.render_target.as_ref(), self.border_brush.as_ref())
+        else {
+            return Err("贴图绘制资源尚未就绪".to_string());
         };
 
-        let mut rc = RECT::default();
-        unsafe {
-            let _ = GetClientRect(self.hwnd, &mut rc);
-        }
-        let cw = (rc.right - rc.left).max(1) as f32;
-        let ch = (rc.bottom - rc.top).max(1) as f32;
+        let (width, height) = self.client_size()?;
+        let (cw, ch) = (width as f32, height as f32);
 
         let iw = self.image.width as f32;
         let ih = self.image.height as f32;
@@ -552,6 +678,9 @@ impl PinWindowState {
             // Preserve aspect ratio with centered cover crop inside the 72x72 thumbnail square.
             let cover = (cw / (bw as f32)).max(ch / (bh as f32));
             (cover, cover)
+        } else if self.initial_scale < 1.0 {
+            // 极窄长图的窗口仍需保留可拖动的宽度，不能把原图强行拉宽。
+            (self.scale, self.scale)
         } else {
             (cw / (bw as f32), ch / (bh as f32))
         };
@@ -610,19 +739,15 @@ impl PinWindowState {
             }));
 
             rt.SetTransform(&transform);
-            let dst = D2D_RECT_F {
-                left: 0.0,
-                top: 0.0,
-                right: iw,
-                bottom: ih,
-            };
-            rt.DrawBitmap(
-                bitmap,
-                Some(&dst),
-                1.0,
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                None,
-            );
+            for strip in &self.strips {
+                rt.DrawBitmap(
+                    &strip.bitmap,
+                    Some(&strip.bounds),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            }
 
             // Reset transform and draw a crisp cyan/slate accent border.
             let identity = Matrix3x2::identity();
@@ -653,10 +778,9 @@ impl PinWindowState {
                         .ok()
                         .and_then(|layout| {
                             let mut metrics = DWRITE_TEXT_METRICS::default();
-                            layout
-                                .GetMetrics(&mut metrics)
-                                .ok()
-                                .map(|_| metrics.widthIncludingTrailingWhitespace.max(metrics.width))
+                            layout.GetMetrics(&mut metrics).ok().map(|_| {
+                                metrics.widthIncludingTrailingWhitespace.max(metrics.width)
+                            })
                         })
                         .unwrap_or_else(|| (hud_str.chars().count() as f32) * 8.0);
 
@@ -687,10 +811,12 @@ impl PinWindowState {
                 }
             }
 
-            if rt.EndDraw(None, None).is_err() {
+            if let Err(err) = rt.EndDraw(None, None) {
                 self.discard_device_resources();
+                return Err(format!("绘制贴图失败：{err}"));
             }
         }
+        Ok(())
     }
 
     fn resize_render_target(&mut self, width: u32, height: u32) {
@@ -739,8 +865,8 @@ impl PinWindowState {
 
     fn reset_transform_state(&mut self) -> (i32, i32, i32, i32) {
         self.collapsed = false;
-        self.scale = 1.0;
-        self.pre_collapse_scale = 1.0;
+        self.scale = self.initial_scale;
+        self.pre_collapse_scale = self.initial_scale;
         self.opacity = 1.0;
         self.rotation_quarters = 0;
         self.flip_h = false;
@@ -750,7 +876,7 @@ impl PinWindowState {
         self.compute_resize_around_center()
     }
 
-    fn transformed_image(&self) -> CapturedImage {
+    fn transformed_image(&self) -> Rc<CapturedImage> {
         transform_image(
             &self.image,
             self.rotation_quarters,
@@ -927,12 +1053,7 @@ fn show_pin_context_menu(hwnd: HWND, cell: &RefCell<PinWindowState>) {
             IDM_PIN_RESET as usize,
             w!("重置缩放与角度 (0)"),
         );
-        let collapse_flags = MF_STRING
-            | if collapsed {
-                MF_CHECKED
-            } else {
-                MF_UNCHECKED
-            };
+        let collapse_flags = MF_STRING | if collapsed { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(
             hmenu,
             collapse_flags,
@@ -1072,16 +1193,16 @@ fn build_d2d_transform(
     }
 }
 
-/// Applies flip and 90° CW rotation to a `CapturedImage` in pure Rust (used for copy/save).
+/// 复制、保存与 OCR 只应用旋转和翻转，不受显示比例、透明度或折叠状态影响。
 fn transform_image(
-    img: &CapturedImage,
+    img: &Rc<CapturedImage>,
     rotation_quarters: u8,
     flip_h: bool,
     flip_v: bool,
-) -> CapturedImage {
+) -> Rc<CapturedImage> {
     let rot = rotation_quarters % 4;
     if rot == 0 && !flip_h && !flip_v {
-        return img.clone();
+        return Rc::clone(img);
     }
 
     let w = img.width as usize;
@@ -1105,31 +1226,24 @@ fn transform_image(
         }
     }
 
-    CapturedImage {
+    Rc::new(CapturedImage {
         origin_x: img.origin_x,
         origin_y: img.origin_y,
         width: out_w as u32,
         height: out_h as u32,
         bgra: out,
-    }
+    })
 }
 
+/// # Safety
+/// 由 Win32 在创建贴图的线程调用。`GWLP_USERDATA` 非零时必须指向该窗口独占的
+/// `Box<RefCell<PinWindowState>>`，所有权在 `WM_NCDESTROY` 时收回。
 unsafe extern "system" fn pin_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_NCCREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        let state_ptr = cs.lpCreateParams as *mut RefCell<PinWindowState>;
-        if !state_ptr.is_null() {
-            (*state_ptr).borrow_mut().hwnd = hwnd;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-        }
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-
     let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PinWindowState>;
     if state_ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -1152,7 +1266,7 @@ unsafe extern "system" fn pin_wnd_proc(
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
             if let Ok(mut state) = cell.try_borrow_mut() {
-                state.render();
+                let _ = state.render();
             }
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
@@ -1297,10 +1411,11 @@ unsafe extern "system" fn pin_wnd_proc(
                         None
                     } else {
                         let factor = 1.0 + state.zoom_step;
+                        let (min, max) = state.zoom_limits;
                         let new_scale = if delta > 0 {
-                            (state.scale * factor).min(MAX_SCALE)
+                            (state.scale * factor).min(max)
                         } else {
-                            (state.scale / factor).max(MIN_SCALE)
+                            (state.scale / factor).max(min)
                         };
                         let changed = (new_scale - state.scale).abs() > 1e-4;
                         state.scale = new_scale;
@@ -1632,8 +1747,9 @@ pub fn render_text_to_pin_image(text: &str) -> Result<CapturedImage, String> {
     };
 
     let mut bits: *mut core::ffi::c_void = ptr::null_mut();
-    let hbm: HBITMAP = unsafe { CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
-        .map_err(|e| format!("CreateDIBSection for note card failed: {e}"))?;
+    let hbm: HBITMAP =
+        unsafe { CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
+            .map_err(|e| format!("CreateDIBSection for note card failed: {e}"))?;
     if bits.is_null() {
         unsafe {
             let _ = DeleteObject(HGDIOBJ(hbm.0));
@@ -1738,19 +1854,162 @@ mod tests {
     use crate::types::ColorRgba;
 
     #[test]
+    fn scroll_pin_is_centered_in_the_chosen_monitor_work_area() {
+        let work = RECT {
+            left: -1920,
+            top: 40,
+            right: 0,
+            bottom: 1080,
+        };
+        let center = POINT { x: -960, y: 560 };
+        let fit = PinLayout::fit_scroll(1200, 16384, center, work).unwrap();
+        assert_eq!(fit.height, 884);
+        assert_eq!(fit.width, 65);
+        assert_eq!(fit.left + fit.width / 2, center.x);
+        assert_eq!(fit.top + fit.height / 2, center.y);
+
+        let edge = PinLayout::fit_scroll(1200, 16384, POINT { x: -1, y: 1079 }, work).unwrap();
+        assert_eq!(edge.left + edge.width, work.right);
+        assert_eq!(edge.top + edge.height, work.bottom);
+        let corner = PinLayout::fit_scroll(1200, 16384, POINT { x: -1920, y: 0 }, work).unwrap();
+        assert_eq!((corner.left, corner.top), (work.left, work.top));
+    }
+
+    #[test]
+    fn only_scroll_pins_scale_to_fit_and_never_enlarge_small_images() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 719,
+        };
+        let center = POINT { x: 640, y: 360 };
+        let short = PinLayout::fit_scroll(320, 300, center, work).unwrap();
+        assert_eq!((short.width, short.height, short.scale), (320, 300, 1.0));
+        let wide = PinLayout::fit_scroll(2560, 1024, center, work).unwrap();
+        assert_eq!((wide.width, wide.height, wide.scale), (1280, 512, 0.5));
+        let narrow = PinLayout::fit_scroll(16, 16384, center, work).unwrap();
+        assert_eq!((narrow.width, narrow.height), (MIN_WINDOW_DIM, 611));
+        assert!(PinLayout::fit_scroll(320, 300, center, RECT::default()).is_err());
+        let regular = PinLayout::original(320, 4096, -10, 70);
+        assert_eq!((regular.left, regular.top), (-10, 70));
+        assert_eq!(
+            (regular.width, regular.height, regular.scale),
+            (320, 4096, 1.0)
+        );
+    }
+
+    #[test]
+    fn zoom_limits_allow_scroll_images_below_ten_percent() {
+        let initial = 884.0 / 16384.0;
+        let (min, max) = zoom_limits(initial, 16384, 8192);
+        assert!(min < initial && max > initial);
+        assert_eq!(max, 0.5);
+        assert_eq!(zoom_limits(1.0, 640, 8192), (MIN_SCALE, MAX_SCALE));
+    }
+
+    #[test]
+    fn direct2d_upload_reuses_opaque_pixels_and_preserves_straight_alpha() {
+        let opaque = [10, 20, 30, 255];
+        assert!(matches!(premultiplied_bgra(&opaque), Cow::Borrowed(_)));
+        let transparent = [10, 20, 30, 128, 255, 255, 255, 0];
+        let converted = premultiplied_bgra(&transparent);
+        assert_eq!(converted.as_ref(), [5, 10, 15, 128, 0, 0, 0, 0]);
+        assert_eq!(transparent, [10, 20, 30, 128, 255, 255, 255, 0]);
+    }
+
+    #[test]
+    fn malformed_pin_never_registers_a_window() {
+        let mut manager = PinManager::new();
+        let bad_image = Rc::new(CapturedImage {
+            origin_x: 0,
+            origin_y: 0,
+            width: 32,
+            height: 4096,
+            bgra: vec![0; 4],
+        });
+        let layout = PinLayout::original(32, 4096, 0, 0);
+        assert!(manager
+            .create_window(bad_image, layout, &AppConfig::default())
+            .is_err());
+        assert_eq!(manager.count(), 0);
+    }
+
+    #[test]
+    #[ignore = "需 Windows 交互式桌面，短暂显示并关闭无焦点的合成长图贴图"]
+    fn scroll_pin_native_smoke() {
+        let center = POINT::default();
+        let monitor = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        assert!(unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool());
+        let work = info.rcWork;
+        let mut manager = PinManager::new();
+        // 像素缓冲合法，但宽度超出 Direct2D 上限。失败后不应留下空白窗口，随后允许重试。
+        let too_wide = Rc::new(CapturedImage {
+            origin_x: 0,
+            origin_y: 0,
+            width: 65536,
+            height: 16,
+            bgra: vec![255; 65536 * 16 * 4],
+        });
+        assert!(manager
+            .create_scroll_pin(too_wide, center.x, center.y, &AppConfig::default())
+            .is_err());
+        assert_eq!(manager.count(), 0);
+
+        let image = Rc::new(CapturedImage {
+            origin_x: 0,
+            origin_y: 0,
+            width: 320,
+            height: 16384,
+            bgra: [0x42, 0x35, 0x2a, 0xff].repeat(320 * 16384),
+        });
+        manager
+            .create_scroll_pin(Rc::clone(&image), center.x, center.y, &AppConfig::default())
+            .unwrap();
+        let hwnd = manager.windows.borrow()[0];
+        let mut bounds = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut bounds) }.unwrap();
+        assert!(bounds.left >= work.left && bounds.right <= work.right);
+        assert!(bounds.top >= work.top && bounds.bottom <= work.bottom);
+        assert!(bounds.bottom - bounds.top <= (work.bottom - work.top) * 85 / 100);
+
+        // 仅访问本线程刚创建的测试窗口。直接核对提交给复制、保存的图像，不触碰用户剪贴板。
+        {
+            let ptr =
+                unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<PinWindowState>;
+            assert!(!ptr.is_null());
+            let mut state = unsafe { &*ptr }.borrow_mut();
+            state.render().unwrap();
+            assert!(Rc::ptr_eq(&image, &state.transformed_image()));
+            assert_eq!(
+                state.strips.last().unwrap().bounds.bottom,
+                image.height as f32
+            );
+        }
+        manager.close_all();
+        assert_eq!(manager.count(), 0);
+    }
+
+    #[test]
     fn transform_image_rotate_and_flip() {
         // 2x1 image: [RED, BLUE]
         let mut bgra = Vec::new();
         for c in [ColorRgba::RED, ColorRgba::BLUE] {
             bgra.extend_from_slice(&[c.b, c.g, c.r, c.a]);
         }
-        let img = CapturedImage {
+        let img = Rc::new(CapturedImage {
             origin_x: 0,
             origin_y: 0,
             width: 2,
             height: 1,
             bgra,
-        };
+        });
+        let original = transform_image(&img, 0, false, false);
+        assert!(Rc::ptr_eq(&original, &img));
 
         // 90° CW -> 1x2: top=RED, bottom=BLUE
         let r90 = transform_image(&img, 1, false, false);
@@ -1785,7 +2044,10 @@ mod tests {
             .expect("render Chinese/English note card");
         assert!(img.width >= 160 && img.width <= 640);
         assert!(img.height >= 56 && img.height <= 900);
-        assert_eq!(img.bgra.len(), (img.width as usize) * (img.height as usize) * 4);
+        assert_eq!(
+            img.bgra.len(),
+            (img.width as usize) * (img.height as usize) * 4
+        );
 
         // Top accent bar near center should be #38BDF8.
         let accent = img
@@ -1819,6 +2081,9 @@ mod tests {
         let img = render_text_to_pin_image(&huge).expect("render huge text card");
         assert!(img.width <= 640);
         assert!(img.height <= 900);
-        assert_eq!(img.bgra.len(), (img.width as usize) * (img.height as usize) * 4);
+        assert_eq!(
+            img.bgra.len(),
+            (img.width as usize) * (img.height as usize) * 4
+        );
     }
 }

@@ -8,7 +8,8 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetWindowRect, IsIconic, IsWindowVisible,
+    EnumChildWindows, EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible,
 };
 
 use crate::types::RectI;
@@ -29,11 +30,51 @@ pub struct WindowRect {
 #[derive(Debug, Default, Clone)]
 pub struct WindowDetector {
     rects: Vec<WindowRect>,
+    top_windows: Vec<TopWindow>,
+}
+
+/// 覆盖层出现前的顶层窗口。长截图同时核对窗口、线程、进程和物理边界，避免把后来的遮挡物当目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TopWindow {
+    pub hwnd: HWND,
+    pub rect: RectI,
+    thread: u32,
+    process: u32,
+}
+
+impl TopWindow {
+    fn new(hwnd: HWND, rect: RectI) -> Self {
+        let mut process = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process)) };
+        Self {
+            hwnd,
+            rect,
+            thread,
+            process,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic(rect: RectI) -> Self {
+        Self {
+            hwnd: HWND::default(),
+            rect,
+            thread: 0,
+            process: 0,
+        }
+    }
+
+    /// 判断窗口标识与初始边界是否仍一致，关闭、最小化或切换虚拟桌面均视为不可用。
+    pub(crate) fn unchanged(&self) -> bool {
+        self.thread != 0
+            && visible_bounds(self.hwnd).is_some_and(|rect| Self::new(self.hwnd, rect) == *self)
+    }
 }
 
 struct EnumTopState {
     exclude_hwnd: Option<isize>,
     rects: Vec<WindowRect>,
+    top_windows: Vec<TopWindow>,
 }
 
 struct EnumChildState<'a> {
@@ -49,6 +90,7 @@ impl WindowDetector {
         let mut state = EnumTopState {
             exclude_hwnd,
             rects: Vec::with_capacity(128),
+            top_windows: Vec::new(),
         };
 
         unsafe {
@@ -58,12 +100,23 @@ impl WindowDetector {
             );
         }
 
-        Self { rects: state.rects }
+        Self {
+            rects: state.rects,
+            top_windows: state.top_windows,
+        }
+    }
+
+    /// 前到后的 Z 序快照，不包含子控件。坐标与屏幕抓图使用相同的物理像素单位。
+    pub(crate) fn top_windows(&self) -> &[TopWindow] {
+        &self.top_windows
     }
 
     /// Creates a `WindowDetector` from a pre-built list of rectangles (primarily for testing).
     pub fn from_rects(rects: Vec<WindowRect>) -> Self {
-        Self { rects }
+        Self {
+            rects,
+            top_windows: Vec::new(),
+        }
     }
 
     /// Returns the best matching rectangle containing `(screen_x, screen_y)`.
@@ -133,21 +186,11 @@ unsafe extern "system" fn enum_top_window_proc(hwnd: HWND, lparam: LPARAM) -> BO
         }
     }
 
-    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-        return BOOL(1);
-    }
-
-    if is_window_cloaked(hwnd) {
-        return BOOL(1);
-    }
-
-    let Some(parent_rect) = get_window_frame_rect(hwnd) else {
+    let Some(parent_rect) = visible_bounds(hwnd) else {
         return BOOL(1);
     };
-    if parent_rect.is_empty() {
-        return BOOL(1);
-    }
 
+    state.top_windows.push(TopWindow::new(hwnd, parent_rect));
     state.rects.push(WindowRect {
         rect: parent_rect,
         is_child: false,
@@ -182,8 +225,8 @@ unsafe extern "system" fn enum_child_window_proc(hwnd: HWND, lparam: LPARAM) -> 
         return BOOL(1);
     }
 
-    let clipped = RectI::new(raw.left, raw.top, raw.right, raw.bottom)
-        .intersect(&state.parent_rect);
+    let clipped =
+        RectI::new(raw.left, raw.top, raw.right, raw.bottom).intersect(&state.parent_rect);
     if clipped.is_empty() || clipped == state.parent_rect {
         return BOOL(1);
     }
@@ -195,6 +238,16 @@ unsafe extern "system" fn enum_child_window_proc(hwnd: HWND, lparam: LPARAM) -> 
     state.added_for_parent += 1;
 
     BOOL(1)
+}
+
+/// 读取可见顶层窗口的实际边界，排除隐身、最小化窗口和不可见的调整大小边框。
+pub(crate) fn visible_bounds(hwnd: HWND) -> Option<RectI> {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || is_window_cloaked(hwnd) {
+            return None;
+        }
+        get_window_frame_rect(hwnd).filter(|rect| !rect.is_empty())
+    }
 }
 
 unsafe fn is_window_cloaked(hwnd: HWND) -> bool {
