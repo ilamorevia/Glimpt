@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTS
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE,
-    VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    VK_LEFT, VK_MENU, VK_PROCESSKEY, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, CREATESTRUCTW,
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, IDC_CROSS, IDC_IBEAM,
     IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSG, SW_SHOW, WM_CHAR,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_CREATE, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER,
     WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
@@ -40,12 +40,16 @@ struct CompositionForm {
 }
 
 type ImmGetContextFn = unsafe extern "system" fn(HWND) -> isize;
+type ImmAssociateContextFn = unsafe extern "system" fn(HWND, isize) -> isize;
+type ImmGetVirtualKeyFn = unsafe extern "system" fn(HWND) -> u32;
 type ImmSetCompositionWindowFn =
     unsafe extern "system" fn(isize, *const CompositionForm) -> i32;
 type ImmReleaseContextFn = unsafe extern "system" fn(HWND, isize) -> i32;
 
 struct Imm32Api {
     get_context: ImmGetContextFn,
+    associate_context: ImmAssociateContextFn,
+    get_virtual_key: ImmGetVirtualKeyFn,
     set_composition_window: ImmSetCompositionWindowFn,
     release_context: ImmReleaseContextFn,
 }
@@ -55,6 +59,8 @@ fn imm32_api() -> Option<&'static Imm32Api> {
     API.get_or_init(|| unsafe {
         let hmod = LoadLibraryW(w!("imm32.dll")).ok()?;
         let p_get = GetProcAddress(hmod, s!("ImmGetContext"))?;
+        let p_associate = GetProcAddress(hmod, s!("ImmAssociateContext"))?;
+        let p_key = GetProcAddress(hmod, s!("ImmGetVirtualKey"))?;
         let p_set = GetProcAddress(hmod, s!("ImmSetCompositionWindow"))?;
         let p_rel = GetProcAddress(hmod, s!("ImmReleaseContext"))?;
         Some(Imm32Api {
@@ -62,6 +68,14 @@ fn imm32_api() -> Option<&'static Imm32Api> {
                 unsafe extern "system" fn() -> isize,
                 ImmGetContextFn,
             >(p_get),
+            associate_context: std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                ImmAssociateContextFn,
+            >(p_associate),
+            get_virtual_key: std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                ImmGetVirtualKeyFn,
+            >(p_key),
             set_composition_window: std::mem::transmute::<
                 unsafe extern "system" fn() -> isize,
                 ImmSetCompositionWindowFn,
@@ -82,7 +96,7 @@ use crate::capture_output::CaptureOutput;
 use crate::config::{self, AppConfig};
 use crate::render::d2d::D2DRenderer;
 use crate::render::overlay_draw::{
-    hit_test_handle, render_overlay, OverlayRenderState, ResizeHandle, ToolbarAction,
+    hit_test_handle, magnifier_color_text, render_overlay, OverlayRenderState, ResizeHandle, ToolbarAction,
     ToolbarLayout, STROKE_PRESETS,
 };
 use crate::types::{CapturedImage, ColorRgba, PointF, PointI, RectI};
@@ -90,6 +104,7 @@ use crate::win_detect::WindowDetector;
 
 const CARET_TIMER_ID: usize = 1;
 const CARET_BLINK_MS: u32 = 500;
+const COLOR_ERROR_TIMER_ID: usize = 2;
 const HANDLE_HIT_PAD: i32 = 3;
 const SCROLL_SELECT_BANNER_HINT: &str = "请框选同一窗口内的内容，然后手动上下滚动（Esc 取消）";
 
@@ -97,7 +112,8 @@ const SCROLL_SELECT_BANNER_HINT: &str = "请框选同一窗口内的内容，然
 pub enum OverlayAction {
     Cancelled,
     Output(CaptureOutput),
-    CopyColor(String),
+    /// 剪贴板已经写入成功，调用方只需在截图层退出后显示提示。
+    ColorCopied(String),
     Ocr {
         image: CapturedImage,
         auto_translate: bool,
@@ -130,6 +146,9 @@ struct OverlayController<'a> {
     cursor: PointI,
     drag_mode: DragMode,
     show_hex: bool,
+    shift_tap: bool,
+    write_color: &'a dyn Fn(&str) -> Result<(), String>,
+    color_error: Option<String>,
 
     toolbar: Option<ToolbarLayout>,
     hovered_button: Option<ToolbarAction>,
@@ -139,9 +158,9 @@ struct OverlayController<'a> {
     active_stroke_width: f32,
     doc: AnnotationDoc,
     editing_text: bool,
+    detached_ime: Option<isize>,
     caret_visible: bool,
 
-    done: bool,
     result: Option<OverlayAction>,
     scroll_select_mode: bool,
 }
@@ -152,6 +171,7 @@ impl<'a> OverlayController<'a> {
         detector: &'a WindowDetector,
         config: &'a AppConfig,
         scroll_select_mode: bool,
+        write_color: &'a dyn Fn(&str) -> Result<(), String>,
     ) -> Self {
         let screen_bounds = RectI::new(0, 0, screen.width as i32, screen.height as i32);
         let active_color = ColorRgba::from_hex(&config.default_color).unwrap_or(ColorRgba::RED);
@@ -182,6 +202,9 @@ impl<'a> OverlayController<'a> {
             cursor: initial_cursor,
             drag_mode: DragMode::None,
             show_hex: true,
+            shift_tap: false,
+            write_color,
+            color_error: None,
             toolbar: None,
             hovered_button: None,
             active_tool: AnnotationTool::Select,
@@ -189,8 +212,8 @@ impl<'a> OverlayController<'a> {
             active_stroke_width,
             doc: AnnotationDoc::new(),
             editing_text: false,
+            detached_ime: None,
             caret_visible: true,
-            done: false,
             result: None,
             scroll_select_mode,
         };
@@ -216,7 +239,6 @@ impl<'a> OverlayController<'a> {
 
     fn finish(&mut self, action: OverlayAction) {
         self.result = Some(action);
-        self.done = true;
     }
 
     fn finish_output(&mut self, output: CaptureOutput) {
@@ -272,6 +294,25 @@ impl<'a> OverlayController<'a> {
         )
     }
 
+    // 同一线程的窗口可能共用输入上下文。只解除截图窗口的关联，不切换系统输入法，
+    // 进入文字编辑时再接回原来的上下文，避免拼音在快捷键匹配前接管字母键。
+    fn set_text_editing(&mut self, editing: bool) {
+        self.editing_text = editing;
+        if self.hwnd.is_invalid() {
+            return;
+        }
+        let Some(imm) = imm32_api() else { return };
+        unsafe {
+            if editing {
+                if let Some(context) = self.detached_ime.take() {
+                    (imm.associate_context)(self.hwnd, context);
+                }
+            } else if self.detached_ime.is_none() {
+                self.detached_ime = Some((imm.associate_context)(self.hwnd, 0));
+            }
+        }
+    }
+
     fn commit_text_if_editing(&mut self) {
         if !self.editing_text {
             return;
@@ -285,13 +326,13 @@ impl<'a> OverlayController<'a> {
         } else {
             self.doc.commit_active();
         }
-        self.editing_text = false;
+        self.set_text_editing(false);
     }
 
     fn cancel_text_if_editing(&mut self) {
         if self.editing_text {
             self.doc.cancel_active();
-            self.editing_text = false;
+            self.set_text_editing(false);
         }
     }
 
@@ -470,6 +511,7 @@ impl<'a> OverlayController<'a> {
     }
 
     fn on_lbutton_down(&mut self, pt: PointI) {
+        self.shift_tap = false;
         self.cursor = pt;
 
         // 1. Check toolbar hit first when selection is active.
@@ -642,7 +684,7 @@ impl<'a> OverlayController<'a> {
                     color: self.active_color,
                     stroke_width: self.active_stroke_width,
                 });
-                self.editing_text = true;
+                self.set_text_editing(true);
                 self.caret_visible = true;
                 self.update_ime_position();
             }
@@ -798,12 +840,79 @@ impl<'a> OverlayController<'a> {
         }
     }
 
+    fn copy_pixel(&mut self) {
+        let result = self
+            .screen
+            .sample_pixel(self.cursor.x, self.cursor.y)
+            .ok_or_else(|| "无法读取该像素，请重新取色".to_string())
+            .and_then(|color| {
+                let text = magnifier_color_text(color, self.show_hex);
+                (self.write_color)(&text).map(|()| text)
+            });
+        match result {
+            Ok(text) => self.finish(OverlayAction::ColorCopied(text)),
+            Err(message) => {
+                // 失败不结束会话，保留原画面、选区和取色格式，让用户直接重试。
+                // F2 在松手时默认开始拼接；失败后结束这一次拖动，避免松手覆盖重试状态。
+                if self.scroll_select_mode && matches!(self.drag_mode, DragMode::Selecting { .. }) {
+                    self.drag_mode = DragMode::None;
+                    if !self.hwnd.is_invalid() {
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
+                    }
+                }
+                self.color_error = Some(message);
+                if !self.hwnd.is_invalid() {
+                    unsafe { SetTimer(self.hwnd, COLOR_ERROR_TIMER_ID, 2000, None) };
+                }
+                self.invalidate();
+            }
+        }
+    }
+
+    // 仅在当前截图层处理非文本按键。若 IME 已把原键包装为 VK_PROCESSKEY，
+    // 必须在 TranslateMessage 前还原；快捷键本身不再生成字符或候选词。
+    fn should_translate(&self, msg: &mut MSG, ime_key: impl FnOnce(HWND) -> u32) -> bool {
+        if msg.hwnd != self.hwnd
+            || self.editing_text
+            || !matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+        {
+            return true;
+        }
+        if msg.wParam.0 == VK_PROCESSKEY.0 as usize {
+            let key = ime_key(msg.hwnd);
+            if key != 0 {
+                msg.wParam = WPARAM(key as usize);
+            }
+        }
+        false
+    }
+
     fn on_key_down(&mut self, vk: VIRTUAL_KEY, lparam: LPARAM) -> bool {
+        let pressed = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0 as i32) < 0 };
+        self.handle_key(
+            vk,
+            lparam,
+            pressed(VK_CONTROL),
+            pressed(VK_SHIFT),
+            pressed(VK_MENU),
+        )
+    }
+
+    fn handle_key(
+        &mut self,
+        vk: VIRTUAL_KEY,
+        lparam: LPARAM,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    ) -> bool {
         let is_repeat = (lparam.0 & (1 << 30)) != 0;
-        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
-        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
-        let alt = unsafe { GetKeyState(VK_MENU.0 as i32) < 0 };
         let vk_u32 = vk.0 as u32;
+        if vk != VK_SHIFT {
+            self.shift_tap = false;
+        }
 
         if self.editing_text {
             match vk {
@@ -837,8 +946,16 @@ impl<'a> OverlayController<'a> {
                 self.update_active_annotation_point(pf, true);
                 self.invalidate();
             } else if !is_repeat {
-                self.show_hex = !self.show_hex;
-                self.invalidate();
+                // 抬起前无法区分单击 Shift 和自定义的 Shift+字母快捷键。
+                self.shift_tap = !ctrl && !alt;
+            }
+            return true;
+        }
+
+        // 取色只依赖放大镜焦点，不依赖已确认的选区。长截图开始滚动后不再使用此窗口。
+        if config::matches_hotkey(&self.config.copy_color_hotkey, vk_u32, ctrl, shift, alt) {
+            if !is_repeat {
+                self.copy_pixel();
             }
             return true;
         }
@@ -893,20 +1010,6 @@ impl<'a> OverlayController<'a> {
             }
             return true;
         }
-        if config::matches_hotkey(&self.config.copy_color_hotkey, vk_u32, ctrl, shift, alt) {
-            let c = self
-                .screen
-                .sample_pixel(self.cursor.x, self.cursor.y)
-                .unwrap_or(ColorRgba::BLACK);
-            let text = if self.show_hex {
-                c.to_hex()
-            } else {
-                c.to_rgb_string()
-            };
-            self.finish(OverlayAction::CopyColor(text));
-            return true;
-        }
-
         if self.selection.is_some() {
             if config::matches_hotkey(&self.config.ocr_hotkey, vk_u32, ctrl, shift, alt) {
                 if let Some((img, _, _)) = self.finalize_image() {
@@ -964,9 +1067,16 @@ impl<'a> OverlayController<'a> {
     }
 
     fn on_key_up(&mut self, vk: VIRTUAL_KEY) {
-        if vk == VK_SHIFT && self.drag_mode == DragMode::DrawingAnnotation {
+        if vk != VK_SHIFT {
+            return;
+        }
+        let tapped = std::mem::take(&mut self.shift_tap);
+        if self.drag_mode == DragMode::DrawingAnnotation {
             let pf = PointF::new(self.cursor.x as f32, self.cursor.y as f32);
             self.update_active_annotation_point(pf, false);
+            self.invalidate();
+        } else if tapped && !self.editing_text {
+            self.show_hex = !self.show_hex;
             self.invalidate();
         }
     }
@@ -1012,7 +1122,8 @@ impl<'a> OverlayController<'a> {
             let _ = BeginPaint(self.hwnd, &mut ps);
         }
 
-        let show_magnifier = self.selection.is_none()
+        let show_magnifier = self.scroll_select_mode
+            || self.selection.is_none()
             || matches!(
                 self.drag_mode,
                 DragMode::Selecting { .. } | DragMode::ResizingSelection { .. }
@@ -1025,11 +1136,10 @@ impl<'a> OverlayController<'a> {
                     | DragMode::MovingSelection { .. }
                     | DragMode::ResizingSelection { .. }
             );
-        let top_banner = if self.scroll_select_mode {
-            Some(SCROLL_SELECT_BANNER_HINT)
-        } else {
-            None
-        };
+        let top_banner = self
+            .color_error
+            .as_deref()
+            .or(self.scroll_select_mode.then_some(SCROLL_SELECT_BANNER_HINT));
 
         let needs_recreate = if let (Some(renderer), Some(bg_bitmap)) =
             (self.renderer.as_mut(), self.bg_bitmap.as_ref())
@@ -1113,32 +1223,15 @@ impl<'a> OverlayController<'a> {
     }
 }
 
-/// 在定格桌面上框选和标注；借用原始画面与窗口快照，转长截图时仍可用未叠加工具的首屏。
-pub fn run_capture_overlay(
+/// 在定格画面上框选、标注或取色。两种模式均可能返回已复制的色值；只有
+/// `StartScrollCapture` 才进入滚动拼接。`write_color` 应同步写入剪贴板，失败返回提示文案。
+/// 用户取消时返回 `Cancelled`，空图或窗口、渲染器初始化失败时返回错误。
+pub(crate) fn run_capture_overlay(
     screen: &CapturedImage,
     detector: &WindowDetector,
     config: &AppConfig,
-) -> Result<OverlayAction, String> {
-    run_overlay_internal(screen, detector, config, false)
-}
-
-/// 在原始定格画面上选择手动滚动区域，返回虚拟桌面像素坐标；取消时返回 `None`。
-pub fn run_scroll_region_selector(
-    screen: &CapturedImage,
-    detector: &WindowDetector,
-    config: &AppConfig,
-) -> Result<Option<RectI>, String> {
-    match run_overlay_internal(screen, detector, config, true)? {
-        OverlayAction::StartScrollCapture { region_screen } => Ok(Some(region_screen)),
-        _ => Ok(None),
-    }
-}
-
-fn run_overlay_internal(
-    screen: &CapturedImage,
-    detector: &WindowDetector,
-    config: &AppConfig,
-    scroll_select_mode: bool,
+    mode: crate::CaptureMode,
+    write_color: &dyn Fn(&str) -> Result<(), String>,
 ) -> Result<OverlayAction, String> {
     if screen.width == 0 || screen.height == 0 {
         return Err("cannot run capture overlay on empty screen image".to_string());
@@ -1177,7 +1270,8 @@ fn run_overlay_internal(
         screen,
         detector,
         config,
-        scroll_select_mode,
+        mode == crate::CaptureMode::Scrolling,
+        write_color,
     ))));
     let hwnd = match unsafe {
         CreateWindowExW(
@@ -1206,7 +1300,6 @@ fn run_overlay_internal(
 
     let init_res = {
         let mut ctrl = unsafe { (*ctrl_ptr).borrow_mut() };
-        ctrl.hwnd = hwnd;
         ctrl.init_renderer()
     };
     if let Err(e) = init_res {
@@ -1228,7 +1321,7 @@ fn run_overlay_internal(
 
     let mut msg = MSG::default();
     loop {
-        if unsafe { (*ctrl_ptr).borrow().done } {
+        if unsafe { (*ctrl_ptr).borrow().result.is_some() } {
             break;
         }
         let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
@@ -1242,7 +1335,12 @@ fn run_overlay_internal(
             break;
         }
         unsafe {
-            let _ = TranslateMessage(&msg);
+            let translate = (*ctrl_ptr).borrow().should_translate(&mut msg, |target| {
+                imm32_api().map_or(0, |imm| (imm.get_virtual_key)(target))
+            });
+            if translate {
+                let _ = TranslateMessage(&msg);
+            }
             DispatchMessageW(&msg);
         }
     }
@@ -1257,6 +1355,8 @@ fn run_overlay_internal(
     Ok(controller.result.unwrap_or(OverlayAction::Cancelled))
 }
 
+/// # Safety
+/// 仅由 Win32 分发截图窗口消息；创建时传入的控制器须存活到解除窗口关联。
 unsafe extern "system" fn overlay_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1276,6 +1376,13 @@ unsafe extern "system" fn overlay_wnd_proc(
     let cell = &*ptr;
 
     match msg {
+        WM_CREATE => {
+            // 在窗口首次获取焦点前隔离输入法，F1、F2 共用这条路径。
+            let mut ctrl = cell.borrow_mut();
+            ctrl.hwnd = hwnd;
+            ctrl.set_text_editing(false);
+            LRESULT(0)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             if let Ok(mut ctrl) = cell.try_borrow_mut() {
@@ -1346,6 +1453,14 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_CHAR => {
             if let Ok(mut ctrl) = cell.try_borrow_mut() {
                 ctrl.on_char(wparam.0 as u32);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == COLOR_ERROR_TIMER_ID => {
+            let _ = KillTimer(hwnd, COLOR_ERROR_TIMER_ID);
+            if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                ctrl.color_error = None;
+                ctrl.invalidate();
             }
             LRESULT(0)
         }
@@ -1487,6 +1602,9 @@ fn resize_rect_clamped(
     }
     out
 }
+
+#[cfg(test)]
+mod color_tests;
 
 #[cfg(test)]
 mod tests {

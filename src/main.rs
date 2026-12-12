@@ -616,14 +616,13 @@ fn deliver_capture(
 }
 
 fn run_capture(hwnd: HWND, mode: CaptureMode, cfg: &AppConfig) -> Option<PinImage> {
+    ui::color_tip::dismiss();
     let detector = WindowDetector::snapshot(None);
     let screen = capture::capture_virtual_screen().ok()?;
-    let action = match mode {
-        CaptureMode::Standard => overlay::run_capture_overlay(&screen, &detector, cfg).ok()?,
-        CaptureMode::Scrolling => OverlayAction::StartScrollCapture {
-            region_screen: overlay::run_scroll_region_selector(&screen, &detector, cfg).ok()??,
-        },
-    };
+    let action = overlay::run_capture_overlay(&screen, &detector, cfg, mode, &|text| {
+        clipboard::copy_text_to_clipboard(hwnd, text)
+    })
+    .ok()?;
     match action {
         OverlayAction::Cancelled => None,
         OverlayAction::Output(output) => {
@@ -667,8 +666,8 @@ fn run_capture(hwnd: HWND, mode: CaptureMode, cfg: &AppConfig) -> Option<PinImag
                 }
             }
         }
-        OverlayAction::CopyColor(color_text) => {
-            let _ = clipboard::copy_text_to_clipboard(hwnd, &color_text);
+        OverlayAction::ColorCopied(color_text) => {
+            ui::color_tip::show(&color_text);
             None
         }
         OverlayAction::Ocr {
