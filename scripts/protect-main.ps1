@@ -3,11 +3,11 @@
     Configures local Git hook protection and GitHub branch protection rules for `main`.
 
 .DESCRIPTION
-    1. Configures `git config core.hooksPath .githooks` to block accidental local commits
+    1. Optionally configures `git config --local core.hooksPath .githooks` to block accidental local commits
        and direct pushes to `main`.
     2. Applies GitHub Branch Protection Rules to `main` via `gh api`:
-       - Require Pull Request with at least 1 approving review (dismiss stale reviews)
-       - Require the `verify` CI status check to pass before merging
+       - Require a Pull Request (no approving review required by default)
+       - Require the `verify` check from GitHub Actions to pass before merging
        - Enforce rules for repository administrators
        - Block force pushes and branch deletions
 
@@ -19,17 +19,22 @@
     Protected branch name. Defaults to `main`.
 
 .PARAMETER RequiredApprovals
-    Number of required Pull Request approvals. Defaults to 1.
+    Number of required Pull Request approvals. Defaults to 0 for solo development.
+
+.PARAMETER EnableLocalHooks
+    Also enable the repository's optional pre-commit and pre-push hooks.
 
 .EXAMPLE
     .\scripts\protect-main.ps1
-    .\scripts\protect-main.ps1 -Repo "owner/jietu"
+    .\scripts\protect-main.ps1 -Repo "ilamorevia/glimpt" -EnableLocalHooks
 #>
 [CmdletBinding()]
 param(
     [string]$Repo = "",
     [string]$Branch = "main",
-    [int]$RequiredApprovals = 1
+    [ValidateRange(0, 6)]
+    [int]$RequiredApprovals = 0,
+    [switch]$EnableLocalHooks
 )
 
 $ErrorActionPreference = "Stop"
@@ -57,7 +62,7 @@ function Resolve-RepoSlugFromOrigin {
     return ""
 }
 
-Write-Host "==> [1/2] 配置本地 Git 钩子保护 (core.hooksPath = .githooks)..." -ForegroundColor Cyan
+Write-Host "==> [1/2] 检查本地 Git 环境..." -ForegroundColor Cyan
 
 $gitCmd = Get-Command git -ErrorAction SilentlyContinue
 if (-not $gitCmd) {
@@ -71,12 +76,14 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-& git config core.hooksPath .githooks
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "设置 git config core.hooksPath .githooks 失败。"
-    exit 1
+if ($EnableLocalHooks) {
+    & git config --local core.hooksPath .githooks
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "设置 git config core.hooksPath .githooks 失败。"
+        exit 1
+    }
+    Write-Host "    已启用本地钩子：.githooks/pre-commit 与 .githooks/pre-push（拦截直接提交/推送至 main）。" -ForegroundColor Green
 }
-Write-Host "    已启用本地钩子：.githooks/pre-commit 与 .githooks/pre-push（拦截直接提交/推送至 main）。" -ForegroundColor Green
 
 Write-Host "==> [2/2] 配置 GitHub 远端分支保护规则 ($Branch)..." -ForegroundColor Cyan
 
@@ -87,15 +94,15 @@ if ([string]::IsNullOrWhiteSpace($Repo)) {
 if ([string]::IsNullOrWhiteSpace($Repo)) {
     Write-Warning "未能从 git remote origin 自动解析 GitHub 仓库名 (owner/repo)。"
     Write-Host "请手动传入 -Repo 参数重试，例如：" -ForegroundColor Yellow
-    Write-Host "  .\scripts\protect-main.ps1 -Repo `"owner/jietu`"" -ForegroundColor Yellow
+    Write-Host "  .\scripts\protect-main.ps1 -Repo `"ilamorevia/glimpt`"" -ForegroundColor Yellow
     exit 0
 }
 
 $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
 if (-not $ghCmd) {
-    Write-Warning "未安装 GitHub CLI (gh)，已完成本地钩子配置，但无法自动写入 GitHub 分支保护规则。"
+    Write-Warning "未安装 GitHub CLI (gh)，无法自动写入 GitHub 分支保护规则。"
     Write-Host "请按以下步骤安装并登录 gh 后重新运行：" -ForegroundColor Yellow
-    Write-Host "  1. winget install --id GitHub.cli" -ForegroundColor Yellow
+    Write-Host "  1. scoop install gh" -ForegroundColor Yellow
     Write-Host "  2. gh auth login" -ForegroundColor Yellow
     Write-Host "  3. .\scripts\protect-main.ps1 -Repo `"$Repo`"" -ForegroundColor Yellow
     exit 0
@@ -103,7 +110,7 @@ if (-not $ghCmd) {
 
 Invoke-NativeAllowFail { & gh auth status } | Out-Null
 if ($LASTEXITCODE -ne 0) {
-    Write-Warning "GitHub CLI (gh) 尚未登录，已完成本地钩子配置，但无法自动写入 GitHub 分支保护规则。"
+    Write-Warning "GitHub CLI (gh) 尚未登录，无法自动写入 GitHub 分支保护规则。"
     Write-Host "请先执行登录并重试：" -ForegroundColor Yellow
     Write-Host "  1. gh auth login" -ForegroundColor Yellow
     Write-Host "  2. .\scripts\protect-main.ps1 -Repo `"$Repo`"" -ForegroundColor Yellow
@@ -113,7 +120,8 @@ if ($LASTEXITCODE -ne 0) {
 $payload = [ordered]@{
     required_status_checks = [ordered]@{
         strict   = $true
-        contexts = @("verify")
+        # github.com 的 GitHub Actions App ID；其他来源的同名状态不能替代 CI。
+        checks   = @(@{ context = "verify"; app_id = 15368 })
     }
     enforce_admins = $true
     required_pull_request_reviews = [ordered]@{

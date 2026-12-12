@@ -1,5 +1,5 @@
 #!/bin/sh
-# Block direct pushes (including force pushes and deletions) to `refs/heads/main`.
+# 以远端目标引用为准，拦截对 main 的普通推送、强推及删除。
 
 set -eu
 
@@ -20,7 +20,7 @@ if [ "$blocked" -eq 1 ]; then
     echo "[BLOCKED] Direct pushes to 'refs/heads/main' are blocked." >&2
     echo "" >&2
     echo "请将变更推送到功能分支并通过 Pull Request 合并至 main：" >&2
-    echo "  git push -u origin <your-branch>" >&2
+    echo "  git push -u origin dev/feat-tray-animation" >&2
     echo "" >&2
     echo "如需紧急维护放行，可显式设置环境变量：ALLOW_MAIN_PUSH=1" >&2
     echo "================================================================" >&2

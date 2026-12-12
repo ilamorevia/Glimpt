@@ -1,5 +1,5 @@
 #!/bin/sh
-# Block direct commits to the protected `main` branch.
+# 阻止直接在 main 上创建提交，开发分支统一放在 dev/ 下。
 
 set -eu
 
@@ -11,8 +11,8 @@ if [ "$branch" = "main" ] && [ "${ALLOW_MAIN_COMMIT:-0}" != "1" ]; then
     echo "[BLOCKED] Direct commits to 'main' are blocked by repository policy." >&2
     echo "" >&2
     echo "请先创建功能或修复分支，再提交并提 Pull Request：" >&2
-    echo "  git checkout -b feat/<your-feature>" >&2
-    echo "  git checkout -b fix/<your-fix>" >&2
+    echo "  git switch -c dev/feat-tray-animation" >&2
+    echo "  git switch -c dev/fix-pin-position" >&2
     echo "" >&2
     echo "如需紧急维护放行，可显式设置环境变量：ALLOW_MAIN_COMMIT=1" >&2
     echo "================================================================" >&2
