@@ -87,10 +87,15 @@ struct DxgiSession {
     height: u32,
 }
 
-// Jietu invokes `capture_virtual_screen()` from the main STA UI thread, so a
+// Glimpt invokes `capture_virtual_screen()` from the main STA UI thread, so a
 // thread-local cache avoids mutex overhead and respects COM STA thread affinity.
 thread_local! {
     static DXGI_SESSION: RefCell<Option<DxgiSession>> = const { RefCell::new(None) };
+}
+
+/// Drop desktop duplication and D3D devices on the UI thread before COM shutdown.
+pub(crate) fn release_thread_session() {
+    DXGI_SESSION.take();
 }
 
 struct FrameReleaseGuard<'a>(&'a IDXGIOutputDuplication);

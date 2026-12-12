@@ -30,9 +30,11 @@ const LCS_GM_IMAGES: u32 = 4;
 struct ClipboardGuard;
 
 impl ClipboardGuard {
-    fn open() -> Result<Self, String> {
+    // EmptyClipboard assigns clipboard ownership to the HWND passed here. Only
+    // readers may use a null HWND; writers need an owner for SetClipboardData.
+    fn open(owner: HWND) -> Result<Self, String> {
         for attempt in 0..5 {
-            if unsafe { OpenClipboard(HWND::default()) }.is_ok() {
+            if unsafe { OpenClipboard(owner) }.is_ok() {
                 return Ok(Self);
             }
             if attempt < 4 {
@@ -106,12 +108,12 @@ fn get_clipboard_bytes(format: u32) -> Result<Option<Vec<u8>>, String> {
 
 /// Copies `img` to the Windows clipboard in both `CF_DIBV5` (32bpp bottom-up BGRA)
 /// and registered `"PNG"` format for full alpha fidelity.
-pub fn copy_image_to_clipboard(img: &CapturedImage) -> Result<(), String> {
+pub fn copy_image_to_clipboard(owner: HWND, img: &CapturedImage) -> Result<(), String> {
     let dib_bytes = encode_dibv5_bytes(img)?;
     let png_bytes = img.encode_png()?;
     let png_fmt = png_clipboard_format()?;
 
-    let _guard = ClipboardGuard::open()?;
+    let _guard = ClipboardGuard::open(owner)?;
     unsafe {
         EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
     }
@@ -125,7 +127,7 @@ pub fn copy_image_to_clipboard(img: &CapturedImage) -> Result<(), String> {
 /// Checks registered `"PNG"` format first, then falls back to `CF_DIBV5` and `CF_DIB`.
 pub fn read_image_from_clipboard() -> Result<Option<CapturedImage>, String> {
     let png_fmt = png_clipboard_format().ok();
-    let _guard = ClipboardGuard::open()?;
+    let _guard = ClipboardGuard::open(HWND::default())?;
 
     if let Some(fmt) = png_fmt {
         if let Some(bytes) = get_clipboard_bytes(fmt)? {
@@ -147,12 +149,12 @@ pub fn read_image_from_clipboard() -> Result<Option<CapturedImage>, String> {
 }
 
 /// Copies UTF-8 `text` to the Windows clipboard as null-terminated UTF-16 (`CF_UNICODETEXT`).
-pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+pub fn copy_text_to_clipboard(owner: HWND, text: &str) -> Result<(), String> {
     let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0u16)).collect();
     let byte_len = utf16.len() * size_of::<u16>();
     let bytes = unsafe { std::slice::from_raw_parts(utf16.as_ptr() as *const u8, byte_len) };
 
-    let _guard = ClipboardGuard::open()?;
+    let _guard = ClipboardGuard::open(owner)?;
     unsafe {
         EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
     }
@@ -187,7 +189,7 @@ pub(crate) fn decode_utf16_clipboard_bytes(bytes: &[u8]) -> Option<String> {
 /// Reads Unicode text (`CF_UNICODETEXT`) from the Windows clipboard if available.
 /// Returns `Ok(None)` when clipboard has no text or only whitespace.
 pub fn read_text_from_clipboard() -> Result<Option<String>, String> {
-    let _guard = ClipboardGuard::open()?;
+    let _guard = ClipboardGuard::open(HWND::default())?;
     let Some(bytes) = get_clipboard_bytes(CF_UNICODETEXT)? else {
         return Ok(None);
     };

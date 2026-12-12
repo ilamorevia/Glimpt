@@ -1,11 +1,23 @@
 [package]
-name = "hg-prism"
-version = "1.0.3"
+name = "Glimpt"
+version = "0.1.0"
 edition = "2021"
-description = "HG Prism — Lightweight native Windows screenshot, annotation, OCR, scrolling capture, translation, and screen-pinning tool"
+authors = [
+    # Glimpt 二次开发与维护
+    "Stellan Moone",
+    # HG Prism 原作者 sunshineBoy：https://github.com/sunshineBoy-code/hg-prism
+    "sunshineBoy-code",
+]
+description = "Glimpt 是一款轻量级 Windows 原生截图工具，支持滚动长截图、标注、桌面贴图、离线 OCR 和翻译。"
+readme = "README.md"
+repository = "https://github.com/ilamorevia/Glimpt"
+keywords = ["windows", "screenshot", "annotation", "ocr", "translation"]
+categories = ["gui", "multimedia::images"]
+# 仅构建桌面应用，禁止通过 cargo publish 发布到包注册表。
+publish = false
 
 [[bin]]
-name = "HGPrism"
+name = "Glimpt"
 path = "src/main.rs"
 
 [dependencies]

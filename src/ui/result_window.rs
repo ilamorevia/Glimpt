@@ -41,7 +41,7 @@ pub const WM_PIN_TEXT_REQUEST: u32 = 0x8000 + 301;
 /// Internal message posted from background translation threads to the result window.
 const WM_APP_TRANSLATE_DONE: u32 = WM_APP + 101;
 
-const RESULT_WINDOW_CLASS: PCWSTR = w!("HgJietuOcrResultWindow");
+const RESULT_WINDOW_CLASS: PCWSTR = w!("GlimptOcrResultWindow");
 
 const IDC_OCR_EDIT: usize = 101;
 const IDC_TRANS_EDIT: usize = 102;
@@ -618,7 +618,7 @@ pub fn show_ocr_result_window(
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             RESULT_WINDOW_CLASS,
-            w!("HG Prism — OCR 与翻译"),
+            w!("Glimpt — OCR 与翻译"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             init_x,
             init_y,
@@ -920,7 +920,8 @@ unsafe extern "system" fn result_wnd_proc(
                     let handles = cell.try_borrow().ok().map(|st| (st.ocr_edit, st.ocr_label));
                     if let Some((ocr_edit, ocr_label)) = handles {
                         let text = get_window_text_utf8(ocr_edit);
-                        if !text.trim().is_empty() && clipboard::copy_text_to_clipboard(&text).is_ok()
+                        if !text.trim().is_empty()
+                            && clipboard::copy_text_to_clipboard(hwnd, &text).is_ok()
                         {
                             set_window_text_utf8(ocr_label, "识别原文 (OCR)  ✓ 已复制");
                         }
@@ -937,7 +938,7 @@ unsafe extern "system" fn result_wnd_proc(
                         let trimmed = text.trim();
                         if !trimmed.is_empty()
                             && trimmed != TRANSLATING_PLACEHOLDER
-                            && clipboard::copy_text_to_clipboard(trimmed).is_ok()
+                            && clipboard::copy_text_to_clipboard(hwnd, trimmed).is_ok()
                         {
                             set_window_text_utf8(trans_label, "翻译结果  ✓ 已复制");
                         }

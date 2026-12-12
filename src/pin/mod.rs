@@ -62,7 +62,7 @@ use crate::config::{self, AppConfig};
 use crate::platform::{clipboard, tray};
 use crate::types::CapturedImage;
 
-const PIN_WINDOW_CLASS: PCWSTR = w!("JietuPinWindowClass");
+const PIN_WINDOW_CLASS: PCWSTR = w!("GlimptPinWindowClass");
 
 const WM_PIN_SET_CLICKTHROUGH: u32 = WM_APP + 201;
 
@@ -140,10 +140,11 @@ impl PinManager {
         Ok(dwrite)
     }
 
-    /// Creates a new borderless, topmost pinned window displaying `img` at `(screen_x, screen_y)`.
+    /// 在虚拟桌面的指定像素坐标新建置顶贴图。图像只读共享，各窗口的缩放和旋转互不影响。
+    /// 图像为空、像素长度不匹配或窗口初始化失败时返回错误。
     pub fn create_pin(
         &mut self,
-        img: CapturedImage,
+        img: Rc<CapturedImage>,
         screen_x: i32,
         screen_y: i32,
         config: &AppConfig,
@@ -209,7 +210,7 @@ impl PinManager {
             CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
                 PIN_WINDOW_CLASS,
-                w!("Jietu Pin"),
+                w!("Glimpt Pin"),
                 WS_POPUP,
                 screen_x,
                 screen_y,
@@ -299,7 +300,7 @@ fn ensure_pin_window_class() -> Result<(), String> {
             ..Default::default()
         };
         if RegisterClassExW(&wc) == 0 {
-            reg_err = Some("RegisterClassExW failed for JietuPinWindowClass".to_string());
+            reg_err = Some("RegisterClassExW failed for GlimptPinWindowClass".to_string());
         }
     });
     if let Some(err) = reg_err {
@@ -323,7 +324,7 @@ struct PinWindowState {
     hud_text_brush: Option<ID2D1SolidColorBrush>,
     hud_text_format: Option<IDWriteTextFormat>,
     hud_text: Option<String>,
-    image: CapturedImage,
+    image: Rc<CapturedImage>,
     scale: f32,
     opacity: f32,
     rotation_quarters: u8,
@@ -801,11 +802,11 @@ fn apply_click_through(hwnd: HWND, cell: &RefCell<PinWindowState>, enabled: bool
 }
 
 fn pin_copy_to_clipboard(cell: &RefCell<PinWindowState>) {
-    let img = match cell.try_borrow() {
-        Ok(state) => state.transformed_image(),
+    let (hwnd, img) = match cell.try_borrow() {
+        Ok(state) => (state.hwnd, state.transformed_image()),
         Err(_) => return,
     };
-    let _ = clipboard::copy_image_to_clipboard(&img);
+    let _ = clipboard::copy_image_to_clipboard(hwnd, &img);
 }
 
 fn pin_save_as(hwnd: HWND, cell: &RefCell<PinWindowState>) {

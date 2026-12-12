@@ -78,6 +78,7 @@ fn imm32_api() -> Option<&'static Imm32Api> {
 use crate::annotation::{
     composite_annotations, AnnotationDoc, AnnotationItem, AnnotationKind, AnnotationTool,
 };
+use crate::capture_output::CaptureOutput;
 use crate::config::{self, AppConfig};
 use crate::render::d2d::D2DRenderer;
 use crate::render::overlay_draw::{
@@ -95,13 +96,7 @@ const SCROLL_SELECT_BANNER_HINT: &str = "请框选需要滚动长截图的区域
 /// Result returned when the capture overlay session finishes.
 pub enum OverlayAction {
     Cancelled,
-    CopyToClipboard(CapturedImage),
-    SaveToFile(CapturedImage),
-    PinToScreen {
-        image: CapturedImage,
-        screen_x: i32,
-        screen_y: i32,
-    },
+    Output(CaptureOutput),
     CopyColor(String),
     Ocr {
         image: CapturedImage,
@@ -222,6 +217,10 @@ impl<'a> OverlayController<'a> {
     fn finish(&mut self, action: OverlayAction) {
         self.result = Some(action);
         self.done = true;
+    }
+
+    fn finish_output(&mut self, output: CaptureOutput) {
+        self.finish(OverlayAction::Output(output));
     }
 
     fn update_hover_rect(&mut self) {
@@ -446,12 +445,12 @@ impl<'a> OverlayController<'a> {
             }
             ToolbarAction::Save => {
                 if let Some((img, _, _)) = self.finalize_image() {
-                    self.finish(OverlayAction::SaveToFile(img));
+                    self.finish_output(CaptureOutput::SaveToFile(img));
                 }
             }
             ToolbarAction::Pin => {
                 if let Some((img, screen_x, screen_y)) = self.finalize_image() {
-                    self.finish(OverlayAction::PinToScreen {
+                    self.finish_output(CaptureOutput::PinToScreen {
                         image: img,
                         screen_x,
                         screen_y,
@@ -460,7 +459,7 @@ impl<'a> OverlayController<'a> {
             }
             ToolbarAction::Copy => {
                 if let Some((img, _, _)) = self.finalize_image() {
-                    self.finish(OverlayAction::CopyToClipboard(img));
+                    self.finish_output(CaptureOutput::CopyToClipboard(img));
                 }
             }
             ToolbarAction::Close => {
@@ -770,7 +769,7 @@ impl<'a> OverlayController<'a> {
         if let Some(sel) = self.selection {
             if sel.contains(pt.x, pt.y) {
                 if let Some((img, _, _)) = self.finalize_image() {
-                    self.finish(OverlayAction::CopyToClipboard(img));
+                    self.finish_output(CaptureOutput::CopyToClipboard(img));
                 }
             }
         }
@@ -874,19 +873,19 @@ impl<'a> OverlayController<'a> {
         }
         if config::matches_hotkey(&self.config.overlay_copy_hotkey, vk_u32, ctrl, shift, alt) {
             if let Some((img, _, _)) = self.finalize_image() {
-                self.finish(OverlayAction::CopyToClipboard(img));
+                self.finish_output(CaptureOutput::CopyToClipboard(img));
             }
             return true;
         }
         if config::matches_hotkey(&self.config.overlay_save_hotkey, vk_u32, ctrl, shift, alt) {
             if let Some((img, _, _)) = self.finalize_image() {
-                self.finish(OverlayAction::SaveToFile(img));
+                self.finish_output(CaptureOutput::SaveToFile(img));
             }
             return true;
         }
         if config::matches_hotkey(&self.config.overlay_pin_hotkey, vk_u32, ctrl, shift, alt) {
             if let Some((img, screen_x, screen_y)) = self.finalize_image() {
-                self.finish(OverlayAction::PinToScreen {
+                self.finish_output(CaptureOutput::PinToScreen {
                     image: img,
                     screen_x,
                     screen_y,
@@ -938,7 +937,7 @@ impl<'a> OverlayController<'a> {
 
         if vk == VK_RETURN && !ctrl && !alt {
             if let Some((img, _, _)) = self.finalize_image() {
-                self.finish(OverlayAction::CopyToClipboard(img));
+                self.finish_output(CaptureOutput::CopyToClipboard(img));
             }
             return true;
         }
@@ -1151,7 +1150,7 @@ fn run_overlay_internal(
         GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW failed: {e}"))?
     };
     let hinstance = HINSTANCE::from(hmodule);
-    let class_name = w!("JietuCaptureOverlayClass");
+    let class_name = w!("GlimptCaptureOverlayClass");
 
     unsafe {
         let wc = WNDCLASSEXW {
@@ -1186,7 +1185,7 @@ fn run_overlay_internal(
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class_name,
-            w!("jietu capture overlay"),
+            w!("Glimpt capture overlay"),
             WS_POPUP | WS_VISIBLE,
             origin_x,
             origin_y,

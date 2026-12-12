@@ -34,6 +34,12 @@ thread_local! {
     static CACHED_DWRITE_FACTORY: RefCell<Option<IDWriteFactory>> = const { RefCell::new(None) };
 }
 
+/// Release Win32 graphics resources before COM shutdown, not from DLL thread detach.
+pub(crate) fn release_thread_factories() {
+    CACHED_D2D_FACTORY.take();
+    CACHED_DWRITE_FACTORY.take();
+}
+
 fn get_or_create_d2d_factory() -> Result<ID2D1Factory1, String> {
     CACHED_D2D_FACTORY.with(|cell| {
         if let Some(ref existing) = *cell.borrow() {
