@@ -43,12 +43,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_POPUP, WS_VISIBLE,
 };
 
+pub use crate::capture_output::CaptureOutput as ScrollCaptureAction;
 use crate::config::AppConfig;
 use crate::scroll::stitch::{ScrollStitcher, StitchOutcome};
 use crate::types::{CapturedImage, RectI};
 
-const BORDER_WINDOW_CLASS: PCWSTR = w!("JietuScrollBorderClass");
-const BAR_WINDOW_CLASS: PCWSTR = w!("JietuScrollBarClass");
+const BORDER_WINDOW_CLASS: PCWSTR = w!("GlimptScrollBorderClass");
+const BAR_WINDOW_CLASS: PCWSTR = w!("GlimptScrollBarClass");
 
 /// Border thickness rendered strictly OUTSIDE `region_screen` so `BitBlt(region_screen)`
 /// never captures the indicator border.
@@ -92,18 +93,6 @@ const COLOR_BTN_PRIMARY_BORDER: COLORREF = rgb(56, 189, 248); // #38BDF8
 const COLOR_BTN_CANCEL_BG: COLORREF = rgb(127, 29, 29); // #7F1D1D
 const COLOR_BTN_CANCEL_PRESSED: COLORREF = rgb(153, 27, 27); // #991B1B
 const COLOR_BTN_CANCEL_BORDER: COLORREF = rgb(185, 28, 28); // #B91C1C
-
-/// Final action chosen by the user when finishing a scrolling long screenshot session.
-pub enum ScrollCaptureAction {
-    Cancelled,
-    CopyToClipboard(CapturedImage),
-    SaveToFile(CapturedImage),
-    PinToScreen {
-        image: CapturedImage,
-        screen_x: i32,
-        screen_y: i32,
-    },
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScrollMode {
@@ -599,7 +588,7 @@ pub fn run_scroll_capture(
                 | WS_EX_TRANSPARENT
                 | WS_EX_NOACTIVATE,
             BORDER_WINDOW_CLASS,
-            w!("Jietu Scroll Border"),
+            w!("Glimpt Scroll Border"),
             WS_POPUP,
             border_rect.left,
             border_rect.top,
@@ -650,7 +639,7 @@ pub fn run_scroll_capture(
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             BAR_WINDOW_CLASS,
-            w!("Jietu 滚动长截图"),
+            w!("Glimpt 滚动长截图"),
             WS_POPUP,
             bar_rect.left,
             bar_rect.top,

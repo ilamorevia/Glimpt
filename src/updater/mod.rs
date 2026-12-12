@@ -325,7 +325,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 
 /// Verifies that `data`'s SHA-256 digest matches the first 64-hex-character token found in
-/// `expected_hex` (e.g. `"<hash>  jietu.exe"` or raw `"<hash>"`), compared case-insensitively.
+/// `expected_hex` (e.g. `"<hash>  Glimpt.exe"` or raw `"<hash>"`), compared case-insensitively.
 pub fn verify_sha256(data: &[u8], expected_hex: &str) -> Result<(), String> {
     let cleaned = expected_hex.trim_start_matches('\u{feff}');
     let expected = cleaned
@@ -559,7 +559,7 @@ fn http_get_https_bytes(
     let initial = parse_https_url(url)?;
     let initial_host = initial.host.clone();
 
-    let ua_wide = to_wide_null(&format!("HG-Prism/{CURRENT_VERSION}"));
+    let ua_wide = to_wide_null(&format!("Glimpt/{CURRENT_VERSION}"));
     let session_raw = unsafe {
         let h = WinHttpOpen(
             PCWSTR(ua_wide.as_ptr()),
@@ -732,9 +732,7 @@ fn normalize_version_string(raw: &str) -> Result<String, String> {
 
 /// Parses a GitHub Releases `/releases/latest` JSON payload into [`UpdateInfo`].
 ///
-/// Prefers `HGPrism.exe` (case-insensitive), falling back to `jietu.exe` and then
-/// the first `.exe` asset for backwards compatibility, and pairs it with a matching
-/// `.sha256` asset if present.
+/// Selects only `Glimpt.exe` (case-insensitive) and its matching `.sha256` asset if present.
 pub fn parse_github_release_json(body: &str) -> Result<UpdateInfo, String> {
     let root: Value =
         serde_json::from_str(body).map_err(|e| format!("解析 GitHub Release JSON 失败: {e}"))?;
@@ -766,10 +764,8 @@ pub fn parse_github_release_json(body: &str) -> Result<UpdateInfo, String> {
         .and_then(|v| v.as_array())
         .ok_or_else(|| "GitHub Release 缺少 assets 列表".to_string())?;
 
-    let mut preferred_exe: Option<(String, String, Option<String>)> = None;
-    let mut legacy_exe: Option<(String, String, Option<String>)> = None;
-    let mut fallback_exe: Option<(String, String, Option<String>)> = None;
-    let mut sha_assets: Vec<(String, String)> = Vec::new();
+    let mut exe = None;
+    let mut sha256_url = None;
 
     for asset in assets {
         let Some(name) = asset
@@ -789,50 +785,25 @@ pub fn parse_github_release_json(body: &str) -> Result<UpdateInfo, String> {
             continue;
         };
 
-        let digest_hex = asset
-            .get("digest")
-            .and_then(|v| v.as_str())
-            .and_then(|d| d.trim().strip_prefix("sha256:"))
-            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(str::to_string);
-
-        let lower = name.to_ascii_lowercase();
-        if lower == "hgprism.exe" {
-            preferred_exe = Some((name.to_string(), url.to_string(), digest_hex));
-        } else if lower == "jietu.exe" {
-            legacy_exe = Some((name.to_string(), url.to_string(), digest_hex));
-        } else if lower.ends_with(".exe") && fallback_exe.is_none() {
-            fallback_exe = Some((name.to_string(), url.to_string(), digest_hex));
-        } else if lower.ends_with(".sha256") {
-            sha_assets.push((name.to_string(), url.to_string()));
+        if name.eq_ignore_ascii_case("Glimpt.exe") {
+            let digest_hex = asset
+                .get("digest")
+                .and_then(|value| value.as_str())
+                .and_then(|digest| digest.trim().strip_prefix("sha256:"))
+                .filter(|hash| {
+                    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+                .map(str::to_string);
+            exe = Some((url.to_string(), digest_hex));
+        } else if name.eq_ignore_ascii_case("Glimpt.exe.sha256") && sha256_url.is_none() {
+            sha256_url = Some(url.to_string());
         }
     }
 
-    let (exe_name, download_url, sha256_hex) = preferred_exe
-        .or(legacy_exe)
-        .or(fallback_exe)
-        .ok_or_else(|| "GitHub Release 中未找到 Windows .exe 安装文件".to_string())?;
+    let (download_url, sha256_hex) =
+        exe.ok_or_else(|| "GitHub Release 中未找到 Glimpt.exe".to_string())?;
 
     let _ = parse_https_url(&download_url)?;
-
-    let expected_sha_name = format!("{exe_name}.sha256");
-    let sha256_url = sha_assets
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(&expected_sha_name))
-        .or_else(|| {
-            sha_assets
-                .iter()
-                .find(|(n, _)| n.to_ascii_lowercase().ends_with(".exe.sha256"))
-        })
-        .or_else(|| {
-            if sha_assets.len() == 1 {
-                sha_assets.first()
-            } else {
-                None
-            }
-        })
-        .map(|(_, url)| url.clone());
-
     if let Some(ref url) = sha256_url {
         let _ = parse_https_url(url)?;
     }
@@ -1164,15 +1135,15 @@ mod tests {
     #[test]
     fn verify_sha256_accepts_sha256sum_format_and_rejects_mismatch() {
         let line =
-            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  jietu.exe\r\n";
+            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  Glimpt.exe\r\n";
         assert!(verify_sha256(b"abc", line).is_ok());
 
         let bom_line =
-            "\u{feff}ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *jietu.exe";
+            "\u{feff}ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *Glimpt.exe";
         assert!(verify_sha256(b"abc", bom_line).is_ok());
 
         let bsd_line =
-            "SHA256 (jietu.exe) = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+            "SHA256 (Glimpt.exe) = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         assert!(verify_sha256(b"abc", bsd_line).is_ok());
 
         assert!(verify_sha256(b"abd", line).is_err());
@@ -1180,31 +1151,31 @@ mod tests {
     }
 
     #[test]
-    fn parse_github_release_json_picks_windows_exe_and_sha256() {
+    fn parse_github_release_json_picks_only_glimpt_exe_and_sha256() {
         let sample = r#"{
             "tag_name": "v1.0.1",
             "body": "Bug fixes and improvements",
-            "html_url": "https://github.com/owner/jietu/releases/tag/v1.0.1",
+            "html_url": "https://github.com/owner/Glimpt/releases/tag/v1.0.1",
             "assets": [
                 {
-                    "name": "jietu-linux-x86_64.tar.gz",
-                    "browser_download_url": "https://github.com/owner/jietu/releases/download/v1.0.1/jietu-linux-x86_64.tar.gz"
+                    "name": "glimpt-linux-x86_64.tar.gz",
+                    "browser_download_url": "https://github.com/owner/Glimpt/releases/download/v1.0.1/glimpt-linux-x86_64.tar.gz"
                 },
                 {
                     "name": "other-helper.exe",
-                    "browser_download_url": "https://github.com/owner/jietu/releases/download/v1.0.1/other-helper.exe"
+                    "browser_download_url": "https://github.com/owner/Glimpt/releases/download/v1.0.1/other-helper.exe"
                 },
                 {
-                    "name": "jietu.exe",
-                    "browser_download_url": "https://github.com/owner/jietu/releases/download/v1.0.1/jietu.exe"
+                    "name": "other-helper.exe.sha256",
+                    "browser_download_url": "https://github.com/owner/Glimpt/releases/download/v1.0.1/other-helper.exe.sha256"
                 },
                 {
-                    "name": "HGPrism.exe",
-                    "browser_download_url": "https://github.com/owner/jietu/releases/download/v1.0.1/HGPrism.exe"
+                    "name": "Glimpt.exe",
+                    "browser_download_url": "https://github.com/owner/Glimpt/releases/download/v1.0.1/Glimpt.exe"
                 },
                 {
-                    "name": "HGPrism.exe.sha256",
-                    "browser_download_url": "https://github.com/owner/jietu/releases/download/v1.0.1/HGPrism.exe.sha256"
+                    "name": "Glimpt.exe.sha256",
+                    "browser_download_url": "https://github.com/owner/Glimpt/releases/download/v1.0.1/Glimpt.exe.sha256"
                 }
             ]
         }"#;
@@ -1214,52 +1185,39 @@ mod tests {
         assert_eq!(info.notes, "Bug fixes and improvements");
         assert_eq!(
             info.download_url,
-            "https://github.com/owner/jietu/releases/download/v1.0.1/HGPrism.exe"
+            "https://github.com/owner/Glimpt/releases/download/v1.0.1/Glimpt.exe"
         );
         assert_eq!(
             info.sha256_url.as_deref(),
-            Some("https://github.com/owner/jietu/releases/download/v1.0.1/HGPrism.exe.sha256")
+            Some("https://github.com/owner/Glimpt/releases/download/v1.0.1/Glimpt.exe.sha256")
         );
         assert_eq!(info.sha256_hex, None);
         assert_eq!(
             info.html_url,
-            "https://github.com/owner/jietu/releases/tag/v1.0.1"
+            "https://github.com/owner/Glimpt/releases/tag/v1.0.1"
         );
 
-        // Backwards compatibility: falls back to legacy jietu.exe if HGPrism.exe is absent.
-        let legacy_sample = r#"{
+        let unrelated_exe = r#"{
             "tag_name": "v1.0.1",
             "assets": [
                 {
                     "name": "other-helper.exe",
-                    "browser_download_url": "https://github.com/owner/jietu/releases/download/v1.0.1/other-helper.exe"
+                    "browser_download_url": "https://github.com/owner/Glimpt/releases/download/v1.0.1/other-helper.exe"
                 },
                 {
-                    "name": "jietu.exe",
-                    "browser_download_url": "https://github.com/owner/jietu/releases/download/v1.0.1/jietu.exe"
-                },
-                {
-                    "name": "jietu.exe.sha256",
-                    "browser_download_url": "https://github.com/owner/jietu/releases/download/v1.0.1/jietu.exe.sha256"
+                    "name": "other-helper.exe.sha256",
+                    "browser_download_url": "https://github.com/owner/Glimpt/releases/download/v1.0.1/other-helper.exe.sha256"
                 }
             ]
         }"#;
-        let legacy_info = parse_github_release_json(legacy_sample).expect("parse legacy release");
-        assert_eq!(
-            legacy_info.download_url,
-            "https://github.com/owner/jietu/releases/download/v1.0.1/jietu.exe"
-        );
-        assert_eq!(
-            legacy_info.sha256_url.as_deref(),
-            Some("https://github.com/owner/jietu/releases/download/v1.0.1/jietu.exe.sha256")
-        );
+        assert!(parse_github_release_json(unrelated_exe).is_err());
 
         let no_exe = r#"{
             "tag_name": "v1.0.2",
             "assets": [
                 {
-                    "name": "jietu-linux.tar.gz",
-                    "browser_download_url": "https://github.com/owner/jietu/releases/download/v1.0.2/jietu-linux.tar.gz"
+                    "name": "glimpt-linux.tar.gz",
+                    "browser_download_url": "https://github.com/owner/Glimpt/releases/download/v1.0.2/glimpt-linux.tar.gz"
                 }
             ]
         }"#;
@@ -1269,8 +1227,8 @@ mod tests {
             "tag_name": "v1.0.3",
             "assets": [
                 {
-                    "name": "HGPrism.exe",
-                    "browser_download_url": "http://insecure.example.com/HGPrism.exe"
+                    "name": "Glimpt.exe",
+                    "browser_download_url": "http://insecure.example.com/Glimpt.exe"
                 }
             ]
         }"#;
@@ -1278,10 +1236,34 @@ mod tests {
     }
 
     #[test]
+    fn parse_github_release_json_ignores_unrelated_sha256() {
+        let sample = r#"{
+            "tag_name": "v1.0.1",
+            "assets": [
+                {
+                    "name": "other-helper.exe.sha256",
+                    "browser_download_url": "https://github.com/owner/Glimpt/releases/download/v1.0.1/other-helper.exe.sha256"
+                },
+                {
+                    "name": "glimpt.exe",
+                    "browser_download_url": "https://github.com/owner/Glimpt/releases/download/v1.0.1/glimpt.exe",
+                    "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                }
+            ]
+        }"#;
+        let info = parse_github_release_json(sample).expect("parse github release");
+        assert_eq!(info.sha256_url, None);
+        assert_eq!(
+            info.sha256_hex.as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+    }
+
+    #[test]
     fn parse_manifest_json_valid_and_missing_fields() {
         let valid = r#"{
             "version": "v1.1.0",
-            "download_url": "https://releases.example.com/jietu-1.1.0.exe",
+            "download_url": "https://releases.example.com/Glimpt-1.1.0.exe",
             "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
             "notes": "Added custom manifest support",
             "html_url": "https://releases.example.com/changelog"
@@ -1291,7 +1273,7 @@ mod tests {
         assert_eq!(info.version, "1.1.0");
         assert_eq!(
             info.download_url,
-            "https://releases.example.com/jietu-1.1.0.exe"
+            "https://releases.example.com/Glimpt-1.1.0.exe"
         );
         assert_eq!(
             info.sha256_hex.as_deref(),
@@ -1312,22 +1294,22 @@ mod tests {
     #[test]
     fn validate_repo_slug_accepts_valid_and_rejects_injection() {
         assert_eq!(
-            validate_repo_slug("owner/jietu").as_deref(),
-            Ok("owner/jietu")
+            validate_repo_slug("owner/Glimpt").as_deref(),
+            Ok("owner/Glimpt")
         );
         assert_eq!(
-            validate_repo_slug("  my-org_1/jietu.rs  ").as_deref(),
-            Ok("my-org_1/jietu.rs")
+            validate_repo_slug("  my-org_1/glimpt.rs  ").as_deref(),
+            Ok("my-org_1/glimpt.rs")
         );
 
         assert!(validate_repo_slug("../evil").is_err());
         assert!(validate_repo_slug("owner/..").is_err());
         assert!(validate_repo_slug("owner/a..b").is_err());
-        assert!(validate_repo_slug("owner jietu").is_err());
-        assert!(validate_repo_slug("owner/jietu/extra").is_err());
+        assert!(validate_repo_slug("owner Glimpt").is_err());
+        assert!(validate_repo_slug("owner/Glimpt/extra").is_err());
         assert!(validate_repo_slug("only-owner").is_err());
         assert!(validate_repo_slug("owner/repo?foo=1").is_err());
-        assert!(validate_repo_slug("https://github.com/owner/jietu").is_err());
+        assert!(validate_repo_slug("https://github.com/owner/Glimpt").is_err());
     }
 
     #[test]
@@ -1351,33 +1333,33 @@ mod tests {
     #[test]
     fn parse_wait_pid_from_args_handles_both_forms() {
         assert_eq!(
-            parse_wait_pid_from_args(["jietu.exe", "--wait-old-pid", "4242"]),
+            parse_wait_pid_from_args(["Glimpt.exe", "--wait-old-pid", "4242"]),
             Some(4242)
         );
         assert_eq!(
-            parse_wait_pid_from_args(["jietu.exe", "--wait-old-pid=9876"]),
+            parse_wait_pid_from_args(["Glimpt.exe", "--wait-old-pid=9876"]),
             Some(9876)
         );
-        assert_eq!(parse_wait_pid_from_args(["jietu.exe", "--wait-old-pid"]), None);
+        assert_eq!(parse_wait_pid_from_args(["Glimpt.exe", "--wait-old-pid"]), None);
         assert_eq!(
-            parse_wait_pid_from_args(["jietu.exe", "--wait-old-pid", "0"]),
+            parse_wait_pid_from_args(["Glimpt.exe", "--wait-old-pid", "0"]),
             None
         );
         assert_eq!(
-            parse_wait_pid_from_args(["jietu.exe", "--wait-old-pid", "abc"]),
+            parse_wait_pid_from_args(["Glimpt.exe", "--wait-old-pid", "abc"]),
             None
         );
-        assert_eq!(parse_wait_pid_from_args(["jietu.exe"]), None);
+        assert_eq!(parse_wait_pid_from_args(["Glimpt.exe"]), None);
     }
 
     #[test]
     fn https_url_and_redirect_resolution_enforce_https_only() {
-        let cur = parse_https_url("https://github.com/owner/jietu/releases/download/v1.0.1/jietu.exe")
+        let cur = parse_https_url("https://github.com/owner/Glimpt/releases/download/v1.0.1/Glimpt.exe")
             .expect("valid https url");
         assert_eq!(cur.host, "github.com");
         assert_eq!(cur.port, 443);
 
-        assert!(parse_https_url("http://github.com/owner/jietu").is_err());
+        assert!(parse_https_url("http://github.com/owner/Glimpt").is_err());
         assert!(parse_https_url("https://user@github.com/a").is_err());
 
         let r1 = resolve_redirect_url(
@@ -1387,19 +1369,19 @@ mod tests {
         .expect("allow https redirect");
         assert!(r1.starts_with("https://objects.githubusercontent.com/"));
 
-        let r2 = resolve_redirect_url(&cur, "/new/path/jietu.exe").expect("relative redirect");
-        assert_eq!(r2, "https://github.com/new/path/jietu.exe");
+        let r2 = resolve_redirect_url(&cur, "/new/path/Glimpt.exe").expect("relative redirect");
+        assert_eq!(r2, "https://github.com/new/path/Glimpt.exe");
 
-        assert!(resolve_redirect_url(&cur, "http://evil.example.com/jietu.exe").is_err());
+        assert!(resolve_redirect_url(&cur, "http://evil.example.com/Glimpt.exe").is_err());
     }
 
     #[test]
     fn swap_and_rollback_binary_files_preserves_original_on_failure() {
-        let dir = std::env::temp_dir().join(format!("jietu_updater_swap_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("glimpt_updater_swap_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
 
-        let exe_path = dir.join("jietu.exe");
+        let exe_path = dir.join("Glimpt.exe");
         let new_path = append_path_suffix(&exe_path, ".new");
         let old_path = append_path_suffix(&exe_path, ".old");
 

@@ -10,13 +10,18 @@ pub const MOD_CONTROL: u32 = 0x0002;
 pub const MOD_SHIFT: u32 = 0x0004;
 pub const MOD_WIN: u32 = 0x0008;
 
-/// Persistent user configuration for `jietu`.
+const HOTKEY_DEFAULTS_VERSION: u8 = 1;
+
+/// Persistent user configuration for Glimpt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub capture_hotkey: String,
     pub scroll_hotkey: String,
     pub pin_hotkey: String,
+    /// 旧版没有版本标记。新设置保存后，即使用户主动选回旧组合键也不再迁移。
+    #[serde(default)]
+    pub hotkey_defaults_version: u8,
     pub ocr_hotkey: String,
     pub translate_hotkey: String,
     pub overlay_scroll_hotkey: String,
@@ -51,6 +56,7 @@ impl Default for AppConfig {
             capture_hotkey: "F1".to_string(),
             scroll_hotkey: "F2".to_string(),
             pin_hotkey: "F3".to_string(),
+            hotkey_defaults_version: HOTKEY_DEFAULTS_VERSION,
             ocr_hotkey: "O".to_string(),
             translate_hotkey: "T".to_string(),
             overlay_scroll_hotkey: "L".to_string(),
@@ -74,19 +80,19 @@ impl Default for AppConfig {
             translate_api_key: String::new(),
             scroll_max_frames: 30,
             scroll_delay_ms: 260,
-            update_repo: "sunshineBoy-code/hg-prism".to_string(),
+            update_repo: String::new(),
             update_manifest_url: String::new(),
-            auto_check_updates: true,
+            auto_check_updates: false,
         }
     }
 }
 
-/// Returns `%APPDATA%\jietu\config.toml`, falling back to `.\jietu\config.toml` if `APPDATA` is unset.
+/// Returns `%APPDATA%\Glimpt\config.toml`, falling back to `.\Glimpt\config.toml` if `APPDATA` is unset.
 pub fn config_path() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("jietu").join("config.toml")
+    base.join("Glimpt").join("config.toml")
 }
 
 impl AppConfig {
@@ -96,12 +102,26 @@ impl AppConfig {
         Self::load_from_path(&config_path())
     }
 
-    /// Loads configuration from an explicit path, returning `AppConfig::default()` on error.
+    /// 从指定路径读取配置，失败时使用默认值。旧版默认热键仅在内存中更新，不改写配置文件。
     pub fn load_from_path(path: &Path) -> Self {
-        match fs::read_to_string(path) {
-            Ok(content) => toml::from_str(&content).unwrap_or_default(),
-            Err(_) => Self::default(),
+        let Ok(content) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut cfg: Self = toml::from_str(&content).unwrap_or_default();
+        if cfg.hotkey_defaults_version == 0 {
+            // 只有完整匹配旧默认组合才能推断为自动生成的配置，避免覆盖单项自定义或造成冲突。
+            if cfg.capture_hotkey == "Ctrl+Alt+F1"
+                && cfg.scroll_hotkey == "Ctrl+Alt+F2"
+                && cfg.pin_hotkey == "Ctrl+Alt+F3"
+            {
+                let defaults = Self::default();
+                cfg.capture_hotkey = defaults.capture_hotkey;
+                cfg.scroll_hotkey = defaults.scroll_hotkey;
+                cfg.pin_hotkey = defaults.pin_hotkey;
+            }
+            cfg.hotkey_defaults_version = HOTKEY_DEFAULTS_VERSION;
         }
+        cfg
     }
 
     /// Saves configuration to `config_path()`, creating parent directories if needed.
@@ -274,7 +294,7 @@ pub fn find_hotkey_conflicts(cfg: &AppConfig) -> Vec<(String, String, String)> {
     let global_group: [(&str, &str); 3] = [
         ("极速截图", &cfg.capture_hotkey),
         ("滚动长截图", &cfg.scroll_hotkey),
-        ("剪贴板贴图", &cfg.pin_hotkey),
+        ("贴图（截图优先）", &cfg.pin_hotkey),
     ];
 
     let feature_group: [(&str, &str); 9] = [
@@ -354,9 +374,9 @@ mod tests {
         assert_eq!(cfg.translate_api_key, "");
         assert_eq!(cfg.scroll_max_frames, 30);
         assert_eq!(cfg.scroll_delay_ms, 260);
-        assert_eq!(cfg.update_repo, "sunshineBoy-code/hg-prism");
+        assert!(cfg.update_repo.is_empty());
         assert_eq!(cfg.update_manifest_url, "");
-        assert!(cfg.auto_check_updates);
+        assert!(!cfg.auto_check_updates);
     }
 
     #[test]
@@ -364,6 +384,7 @@ mod tests {
         let cfg = AppConfig {
             capture_hotkey: "Ctrl+Shift+A".to_string(),
             scroll_hotkey: "Alt+F2".to_string(),
+            pin_hotkey: "Shift+F3".to_string(),
             jpeg_quality: 85,
             ocr_language: "zh-Hans-CN".to_string(),
             translate_target_lang: "en".to_string(),
@@ -371,20 +392,20 @@ mod tests {
             translate_api_key: "secret-key".to_string(),
             scroll_max_frames: 45,
             scroll_delay_ms: 320,
-            update_repo: "owner/jietu".to_string(),
-            update_manifest_url: "https://example.com/jietu/latest.json".to_string(),
-            auto_check_updates: false,
+            update_repo: "owner/glimpt".to_string(),
+            update_manifest_url: "https://example.com/glimpt/latest.json".to_string(),
+            auto_check_updates: true,
             ..Default::default()
         };
 
-        let dir = std::env::temp_dir().join("jietu_config_test");
+        let dir = std::env::temp_dir().join(format!("glimpt_config_test_{}", std::process::id()));
         let path = dir.join("config.toml");
         cfg.save_to_path(&path).expect("save config");
 
         let loaded = AppConfig::load_from_path(&path);
         assert_eq!(loaded, cfg);
 
-        // Partial legacy TOML should keep defaults for omitted fields including v1.0.0 updater settings
+        // 缺项只补默认值，保留已指定的热键，也不能因此开启自动更新。
         fs::write(&path, "capture_hotkey = \"F4\"\npin_hotkey = \"F5\"\n").expect("write partial");
         let partial = AppConfig::load_from_path(&path);
         assert_eq!(partial.capture_hotkey, "F4");
@@ -406,16 +427,46 @@ mod tests {
         assert_eq!(partial.translate_api_key, "");
         assert_eq!(partial.scroll_max_frames, 30);
         assert_eq!(partial.scroll_delay_ms, 260);
-        assert_eq!(partial.update_repo, "sunshineBoy-code/hg-prism");
+        assert!(partial.update_repo.is_empty());
         assert_eq!(partial.update_manifest_url, "");
-        assert!(partial.auto_check_updates);
+        assert!(!partial.auto_check_updates);
 
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn only_unversioned_factory_hotkeys_are_upgraded() {
+        let path = std::env::temp_dir().join(format!("glimpt_hotkeys_{}.toml", std::process::id()));
+        let legacy = r#"capture_hotkey = "Ctrl+Alt+F1"
+scroll_hotkey = "Ctrl+Alt+F2"
+pin_hotkey = "Ctrl+Alt+F3"
+jpeg_quality = 83
+"#;
+        fs::write(&path, legacy).unwrap();
+        let upgraded = AppConfig::load_from_path(&path);
+        assert_eq!(upgraded.capture_hotkey, "F1");
+        assert_eq!(upgraded.scroll_hotkey, "F2");
+        assert_eq!(upgraded.pin_hotkey, "F3");
+        assert_eq!(upgraded.jpeg_quality, 83);
+        assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+
+        fs::write(&path, legacy.replace("Ctrl+Alt+F1", "F4")).unwrap();
+        let mut custom = AppConfig::load_from_path(&path);
+        assert_eq!(custom.capture_hotkey, "F4");
+        assert_eq!(custom.scroll_hotkey, "Ctrl+Alt+F2");
+        assert_eq!(custom.pin_hotkey, "Ctrl+Alt+F3");
+
+        custom.capture_hotkey = "Ctrl+Alt+F1".to_string();
+        custom.save_to_path(&path).unwrap();
+        assert_eq!(AppConfig::load_from_path(&path), custom);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn parse_hotkey_valid_and_invalid() {
         assert_eq!(parse_hotkey("F1"), Some((0, 0x70)));
+        assert_eq!(parse_hotkey("F2"), Some((0, 0x71)));
         assert_eq!(parse_hotkey("F3"), Some((0, 0x72)));
         assert_eq!(parse_hotkey("f12"), Some((0, 0x7B)));
         assert_eq!(
@@ -437,14 +488,14 @@ mod tests {
     }
 
     #[test]
-    fn config_path_ends_with_jietu_config_toml() {
+    fn config_path_ends_with_glimpt_config_toml() {
         let path = config_path();
         assert_eq!(path.file_name().and_then(|s| s.to_str()), Some("config.toml"));
         assert_eq!(
             path.parent()
                 .and_then(|p| p.file_name())
                 .and_then(|s| s.to_str()),
-            Some("jietu")
+            Some("Glimpt")
         );
     }
 
@@ -534,7 +585,7 @@ mod tests {
             conflicts,
             vec![(
                 "极速截图".to_string(),
-                "剪贴板贴图".to_string(),
+                "贴图（截图优先）".to_string(),
                 "Ctrl+Shift+A".to_string()
             )]
         );

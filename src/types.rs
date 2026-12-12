@@ -1,4 +1,4 @@
-//! Core shared geometry, color, and captured image types for `jietu`.
+//! Core shared geometry, color, and captured image types for `Glimpt`.
 
 use std::io::Cursor;
 

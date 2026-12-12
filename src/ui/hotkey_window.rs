@@ -1,4 +1,4 @@
-//! Native Win32 Hotkey Settings Window (`HG Prism — 快捷键设置`).
+//! Native Win32 Hotkey Settings Window (`Glimpt — 快捷键设置`).
 //!
 //! Provides a single-instance, DPI-aware modeless window allowing users to record
 //! custom global and overlay/feature hotkeys, reset individual or all bindings to
@@ -46,7 +46,7 @@ use crate::config::{
 /// Custom window message posted to `owner_hwnd` after hotkeys are saved to disk.
 pub const WM_HOTKEYS_UPDATED: u32 = 0x8000 + 302;
 
-const HOTKEY_WINDOW_CLASS: PCWSTR = w!("HgJietuHotkeySettingsWindow");
+const HOTKEY_WINDOW_CLASS: PCWSTR = w!("GlimptHotkeySettingsWindow");
 
 /// Total number of configurable hotkey rows (3 global + 9 overlay/feature).
 pub(crate) const HOTKEY_ROW_COUNT: usize = 12;
@@ -112,7 +112,7 @@ pub(crate) const HOTKEY_ROWS: [HotkeyRowSpec; HOTKEY_ROW_COUNT] = [
     },
     HotkeyRowSpec {
         field: HotkeyField::Pin,
-        label: "剪贴板贴图",
+        label: "贴图（截图优先）",
     },
     // Overlay & feature hotkeys (3..12)
     HotkeyRowSpec {
@@ -719,7 +719,7 @@ fn show_warning_box(owner: HWND, message: &str) {
         let _ = MessageBoxW(
             owner,
             PCWSTR(text_w.as_ptr()),
-            w!("HG Prism — 快捷键设置"),
+            w!("Glimpt — 快捷键设置"),
             MB_OK | MB_ICONWARNING,
         );
     }
@@ -757,7 +757,7 @@ pub fn show_hotkey_settings_window(owner_hwnd: HWND, current_config: AppConfig) 
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             HOTKEY_WINDOW_CLASS,
-            w!("HG Prism — 快捷键设置"),
+            w!("Glimpt — 快捷键设置"),
             win_style,
             init_x,
             init_y,

@@ -1,6 +1,6 @@
-//! Build script that embeds `assets/hg_prism.ico` (RT_GROUP_ICON ID=1 + RT_ICON IDs 1..=N)
+//! Build script that embeds `assets/glimpt.ico` (RT_GROUP_ICON ID=1 + RT_ICON IDs 1..=N)
 //! and Windows `VS_VERSION_INFO` (RT_VERSION ID=1) into a native x86_64 COFF `.rsrc` object
-//! file linked into `HGPrism.exe`, with zero external resource-compiler dependencies.
+//! file linked into `Glimpt.exe`, with zero external resource-compiler dependencies.
 
 use std::env;
 use std::fs;
@@ -10,6 +10,9 @@ const RT_ICON: u32 = 3;
 const RT_GROUP_ICON: u32 = 14;
 const RT_VERSION: u32 = 16;
 const LANG_EN_US: u32 = 0x0409;
+// Windows 按语言与代码页查找版本字符串，资源目录、StringTable 和 Translation 需要一致。
+const VERSION_LANG_ZH_CN: u16 = 0x0804;
+const VERSION_CODE_PAGE: u16 = 1200;
 
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 const IMAGE_REL_AMD64_ADDR32NB: u16 = 0x0003;
@@ -139,24 +142,22 @@ fn build_version_string_node(key: &str, value: &str) -> Vec<u8> {
 }
 
 fn build_version_info() -> Vec<u8> {
-    // 1. StringTable ("040904b0")
+    // 简体中文版本信息使用 Unicode 字符串表。
     let mut string_table = Vec::new();
     string_table.extend_from_slice(&0u16.to_le_bytes()); // wLength placeholder
     string_table.extend_from_slice(&0u16.to_le_bytes()); // wValueLength
     string_table.extend_from_slice(&1u16.to_le_bytes()); // wType = 1 (text)
-    push_utf16_nul(&mut string_table, "040904b0");
+    let table_key = format!("{VERSION_LANG_ZH_CN:04x}{VERSION_CODE_PAGE:04x}");
+    push_utf16_nul(&mut string_table, &table_key);
     pad4(&mut string_table);
 
     let entries = [
-        ("ProductName", "HG Prism"),
-        (
-            "FileDescription",
-            "HG Prism — 极速原生截图·贴图·OCR·长截图·翻译工具",
-        ),
-        ("FileVersion", "1.0.3.0"),
-        ("ProductVersion", "1.0.3.0"),
-        ("OriginalFilename", "HGPrism.exe"),
-        ("InternalName", "HGPrism"),
+        ("ProductName", env!("CARGO_PKG_NAME")),
+        ("FileDescription", env!("CARGO_PKG_DESCRIPTION")),
+        ("FileVersion", env!("CARGO_PKG_VERSION")),
+        ("ProductVersion", env!("CARGO_PKG_VERSION")),
+        ("OriginalFilename", concat!(env!("CARGO_PKG_NAME"), ".exe")),
+        ("InternalName", env!("CARGO_PKG_NAME")),
     ];
     for (i, (k, v)) in entries.iter().enumerate() {
         let child = build_version_string_node(k, v);
@@ -186,8 +187,8 @@ fn build_version_info() -> Vec<u8> {
     var_node.extend_from_slice(&0u16.to_le_bytes()); // wType = 0 (binary)
     push_utf16_nul(&mut var_node, "Translation");
     pad4(&mut var_node);
-    var_node.extend_from_slice(&(LANG_EN_US as u16).to_le_bytes());
-    var_node.extend_from_slice(&0x04B0u16.to_le_bytes()); // Unicode code page 1200
+    var_node.extend_from_slice(&VERSION_LANG_ZH_CN.to_le_bytes());
+    var_node.extend_from_slice(&VERSION_CODE_PAGE.to_le_bytes());
     let var_len = var_node.len() as u16;
     var_node[0..2].copy_from_slice(&var_len.to_le_bytes());
 
@@ -211,8 +212,17 @@ fn build_version_info() -> Vec<u8> {
     pad4(&mut root);
 
     // VS_FIXEDFILEINFO (52 bytes)
-    let ver_ms: u32 = 1 << 16; // 1.0
-    let ver_ls: u32 = 3 << 16; // 3.0 (1.0.3.0)
+    let major = env!("CARGO_PKG_VERSION_MAJOR")
+        .parse::<u16>()
+        .expect("major version must fit in WORD");
+    let minor = env!("CARGO_PKG_VERSION_MINOR")
+        .parse::<u16>()
+        .expect("minor version must fit in WORD");
+    let patch = env!("CARGO_PKG_VERSION_PATCH")
+        .parse::<u16>()
+        .expect("patch version must fit in WORD");
+    let ver_ms = (u32::from(major) << 16) | u32::from(minor);
+    let ver_ls = u32::from(patch) << 16;
     let fixed_fields: [u32; 13] = [
         0xFEEF_04BD, // dwSignature
         0x0001_0000, // dwStrucVersion
@@ -415,7 +425,7 @@ fn build_coff_rsrc_object(mut groups: Vec<ResourceTypeGroup>) -> Vec<u8> {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/hg_prism.ico");
+    println!("cargo:rerun-if-changed=assets/glimpt.ico");
     println!("cargo:rerun-if-changed=build.rs");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -425,7 +435,7 @@ fn main() {
     }
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let ico_path = manifest_dir.join("assets").join("hg_prism.ico");
+    let ico_path = manifest_dir.join("assets").join("glimpt.ico");
     let ico_bytes = fs::read(&ico_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", ico_path.display()));
     let frames = parse_ico(&ico_bytes)
@@ -450,16 +460,16 @@ fn main() {
         },
         ResourceTypeGroup {
             type_id: RT_VERSION,
-            items: vec![(1, LANG_EN_US, version_info_data)],
+            items: vec![(1, u32::from(VERSION_LANG_ZH_CN), version_info_data)],
         },
     ];
 
     let coff_obj = build_coff_rsrc_object(groups);
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let out_path: PathBuf = Path::new(&out_dir).join("jietu_res.o");
+    let out_path: PathBuf = Path::new(&out_dir).join("glimpt_res.o");
     fs::write(&out_path, &coff_obj)
         .unwrap_or_else(|e| panic!("failed to write {}: {e}", out_path.display()));
 
     println!("cargo:rustc-link-arg={}", out_path.display());
-    println!("cargo:rustc-env=JIETU_RES_OBJ={}", out_path.display());
+    println!("cargo:rustc-env=GLIMPT_RES_OBJ={}", out_path.display());
 }

@@ -1,29 +1,28 @@
 <div align="center">
 
-<img src="assets/hg_prism_256.png" width="128" alt="HG Prism">
+<img src="assets/glimpt.gif" width="160" alt="Glimpt 软糖猫猫举起相机，取景并按下快门">
 
-# HG Prism（棱镜）
+# Glimpt
 
 **基于 Rust 与 Direct2D 打造的 Windows 原生极速截图、贴图、离线 OCR、滚动长截图与双语翻译工具**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.3-0ea5e9?style=flat-square)](https://github.com/sunshineBoy-code/hg-prism/releases/latest)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078d4?style=flat-square&logo=windows)](https://github.com/sunshineBoy-code/hg-prism/releases/latest)
+![Version](https://img.shields.io/badge/Development-v0.1.0-0ea5e9?style=flat-square)
+![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078d4?style=flat-square&logo=windows)
 [![Built with](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Direct2D-dea584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
-[![CI](https://github.com/sunshineBoy-code/hg-prism/actions/workflows/ci.yml/badge.svg)](https://github.com/sunshineBoy-code/hg-prism/actions/workflows/ci.yml)
+[![CI](https://github.com/ilamorevia/glimpt/actions/workflows/ci.yml/badge.svg)](https://github.com/ilamorevia/glimpt/actions/workflows/ci.yml)
 
 </div>
 
 ---
 
-## 立即下载（Download）
+## 开始使用
 
-单文件绿色免安装（约 1.5 MB），无需任何第三方运行时依赖，双击即用：
+当前为开发版，尚未发布安装包。请先[从源码构建](#从源码构建)，再运行 `target\release\Glimpt.exe`。程序驻留在系统托盘，按 `F1` 截图、`F2` 截长图、`F3` 贴图。
 
-- **直接下载 Windows 64位单文件版**：[HGPrism.exe (Latest)](https://github.com/sunshineBoy-code/hg-prism/releases/latest/download/HGPrism.exe)
-- **SHA-256 校验文件**：[HGPrism.exe.sha256](https://github.com/sunshineBoy-code/hg-prism/releases/latest/download/HGPrism.exe.sha256)
-- **全部历史版本**：[GitHub Releases](https://github.com/sunshineBoy-code/hg-prism/releases)
+- 普通截图和滚动长截图复制图片、保存到文件或直接新建贴图成功后，托盘猫猫播放一次约 400 毫秒的快门动画。取消、操作失败、取色、识别文字和从剪贴板贴图不会触发。
+- 右键托盘 →「关于 Glimpt」，悬停在猫猫上可播放完整动画，也可以查看版本、打开项目仓库或反馈问题。
 
-> 下载后可在 PowerShell 中运行 `Get-FileHash .\HGPrism.exe -Algorithm SHA256` 与 `.sha256` 校验文件比对完整性。
+Glimpt 基于 [sunshineBoy-code 的 HG Prism](https://github.com/sunshineBoy-code/hg-prism) 二次开发，感谢原作者。两个程序使用独立的配置、单实例标识和开机启动项，不自动迁移旧配置。当前上游代码中未见明确的许可证文件，对外分发前需先确认授权。
 
 ---
 
@@ -40,7 +39,7 @@
 | **双语划屏翻译** | 内置 WinHTTP 免 Key 中英双语翻译通道，开箱即用；同时支持配置 **OpenAI 兼容自定义 API**（兼容 DeepSeek、硅基流动、本地 Ollama 等）获得更高质量翻译。 |
 | **抗固定顶栏滚动长截图** | 面向网页与长文档的自动滚轮捕获与图像拼接算法，智能过滤固定导航栏（Sticky Header）与重复帧，流畅输出高清长图。 |
 | **图形化快捷键设置** | 托盘右键菜单内置原生**快捷键设置**窗口，点击输入框直接按下组合键即可录制，支持全部 12 项全局与选区快捷键自定义、冲突检测、一键恢复默认与保存即热重载。 |
-| **轻量驻留与维护** | 系统托盘低内存驻留，支持**开机自启**、TOML **配置热重载**（修改即生效）以及基于 GitHub Releases 的**自动检查更新与无感自更新**。 |
+| **轻量驻留与维护** | 支持开机自启、快捷键设置和 TOML 配置重载。开发版默认不配置更新源，也不在启动时检查更新。 |
 
 ---
 
@@ -52,20 +51,22 @@
 | :--- | :--- |
 | `F1` | 启动区域截图 / 窗口智能捕获 |
 | `F2` | 启动滚动长截图（抗固定顶栏自动拼接） |
-| `F3` | 将剪贴板中的图片或纯文本直接贴图到桌面（便签模式） |
+| `F3` | 在鼠标位置贴出最近一次成功的普通截图或长截图；还没有截图时，贴出剪贴板图片或将文字显示为便签 |
+
+`F3` 可以反复贴出同一张截图。Glimpt 只在内存中保留本次运行最近一次成功复制、保存或直接贴出的截图，取消截图、输出失败和更改剪贴板均不会替换它。要直接使用当前剪贴板，右键托盘选择「剪贴板贴图」。
 
 ### 截图选区与标注快捷键（默认键位，均可在「快捷键设置」中自定义）
 
 | 快捷键 | 功能说明 |
 | :--- | :--- |
-| `O` | 对当前选区执行 WinRT 离线 OCR 文字识别并复制结果 |
+| `O` | 对当前选区执行 WinRT 离线 OCR，在结果窗口查看或复制文字 |
 | `T` | 对当前选区执行 OCR + 双语翻译（结果弹窗/复制） |
 | `L` | 从当前选区发起滚动长截图 |
 | `C` | 复制放大镜当前焦点像素的 HEX 色值 |
 | `Shift`（按住） | 约束矩形为正方形、椭圆为正圆、直线/箭头为 45° 步进对齐 |
 | `Ctrl + Z` / `Ctrl + Y` | 撤销 / 重做上一步矢量标注 |
 | `Ctrl + C` / `Enter` | 将当前选区（含标注）复制到剪贴板并退出截图 |
-| `Ctrl + S` | 另存为 PNG / JPEG 图片（默认命名 `HGPrism_YYYYMMDD_HHMMSS.png`） |
+| `Ctrl + S` | 另存为 PNG / JPEG 图片（默认命名 `Glimpt_YYYYMMDD_HHMMSS.png`） |
 | `Ctrl + T` | 将当前选区直接固定为桌面贴图窗口 |
 | `Esc` / 右键 | 取消当前工具或退出截图模式 |
 
@@ -85,7 +86,9 @@
 
 ## 配置说明
 
-配置文件位于 `%APPDATA%\jietu\config.toml`，首次运行自动生成。可在托盘右键菜单直接打开原生**快捷键设置**窗口可视化修改全部 12 项快捷键（带冲突检测与即时热重载），或点击「打开配置文件」手动编辑保存（部分字段留空或省略时自动使用默认值）：
+配置文件位于 `%APPDATA%\Glimpt\config.toml`，首次运行自动生成。托盘菜单的「快捷键设置」可以修改全部 12 项快捷键，保存即生效。也可用「打开配置文件」手动编辑，保存后从托盘重新加载配置。缺省字段使用默认值。
+
+旧版 Glimpt 若仍使用完整的三组默认组合键，启动新版后会自动使用 `F1` / `F2` / `F3`，不会改写原文件。已有自定义键位会保留。需要继续用旧组合键时，可在新版「快捷键设置」里重新指定并保存。
 
 ```toml
 # 全局热键（支持 Ctrl / Alt / Shift / Win 组合，如 "Ctrl+Shift+A"）
@@ -118,10 +121,10 @@ translate_api_key = ""           # 自定义 OpenAI 兼容 API Key
 scroll_max_frames = 30
 scroll_delay_ms = 260
 
-# 自动更新配置
-update_repo = "sunshineBoy-code/hg-prism"
+# 开发阶段保持为空。仅在确认发布来源可信时配置更新源。
+update_repo = ""
 update_manifest_url = ""
-auto_check_updates = true
+auto_check_updates = false
 ```
 
 ---
@@ -131,32 +134,52 @@ auto_check_updates = true
 ### 环境要求
 
 - Windows 10 / 11 (x64)
-- [Rust 工具链](https://rustup.rs/)（Stable 1.75+，`x86_64-pc-windows-msvc`）
+- [Rust 工具链](https://rustup.rs/)（当前稳定版，CI 使用 `x86_64-pc-windows-msvc`）
 - Visual Studio C++ Build Tools（包含 Windows 10/11 SDK）
 
 ### 构建与验证
 
 ```powershell
 # 克隆仓库
-git clone https://github.com/sunshineBoy-code/hg-prism.git
-cd hg-prism
+git clone https://github.com/ilamorevia/glimpt.git
+cd glimpt
 
 # 运行单元测试
-cargo test
+cargo test --locked
 
 # 运行 Clippy 静态检查（零警告要求）
-cargo clippy --all-targets -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
 
-# 编译 Release 单文件可执行程序（输出 HGPrism.exe）
-cargo build --release
+# 编译本地优化版本（不会发布）
+cargo build --release --locked
+.\target\release\Glimpt.exe
 ```
 
 ---
 
-## 贡献指南
+## 开发与持续集成
 
-本仓库的 `main` 分支已启用分支保护规则，**禁止直接向 `main` 推送提交**：
+从最新 `main` 建立 `dev/<类型>-<主题>` 分支，例如 `dev/fix-pin-position`。面向 `main` 的 PR 和 `main` 上的推送都会运行 [CI / verify](.github/workflows/ci.yml)，与本地复用 [check.ps1](scripts/check.ps1)。本仓库的 `main` 要求 PR 跟上最新基线并通过 GitHub Actions 的 `verify`，无需他人审批，管理员同样受限。
 
-1. 从 `main` 检出功能或修复分支（如 `git checkout -b feat/your-feature`）。
-2. 完成修改后，确保本地通过 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test`。
-3. 推送分支并创建 Pull Request，等待 GitHub Actions `CI / verify` 检查全部通过并完成代码评审后合并。
+使用 PowerShell 7.4+，在仓库根目录执行。CI 使用默认 MSVC 工具链；本机若使用 Windows GNU 工具链，可给两个脚本加 `-Toolchain stable-gnu`。
+
+```powershell
+# 每个新克隆执行一次，阻止在 main 提交或直接推送、删除远端 main
+git config --local core.hooksPath .githooks
+
+# 运行测试、Clippy、Release 构建和 Windows 文件信息校验
+./scripts/check.ps1
+```
+
+[submit.ps1](scripts/submit.ps1) 面向 `ilamorevia/Glimpt` 维护者，需安装并登录 GitHub CLI。按[提交规范](AGENTS.md)完成本地 GPG 签名提交并保持工作区干净后，按需选一条命令：
+
+```powershell
+./scripts/submit.ps1 -AutoMerge -WhatIf  # 运行检查并预览，不推送或写入 GitHub
+./scripts/submit.ps1                     # 推送并创建或复用 PR，不合并
+./scripts/submit.ps1 -AutoMerge          # 同上，并在满足保护条件时以 Merge Commit 合并
+```
+
+脚本不自动暂存文件、打标签或删除分支。可用 `-Title` 和 `-BodyFile` 指定新 PR 的标题与 Markdown 正文。已启用自动合并时，后续推送也可能触发合并；请以 GitHub 的 `MERGED` 状态为准。
+
+- [`scripts/protect-main.ps1`](scripts/protect-main.ps1) 会通过 GitHub CLI **修改远端分支保护**。普通开发不需要执行；只有显式传入 `-EnableLocalHooks` 才会同时启用本地钩子。
+- [Windows package check](.github/workflows/release.yml) 仅支持手动触发，在临时构建环境生成 `Glimpt.exe` 和 `Glimpt.exe.sha256` 并检查格式。不会上传安装包、创建 Release，推送标签也不会触发发布。

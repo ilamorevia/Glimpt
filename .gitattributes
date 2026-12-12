@@ -1,0 +1,2 @@
+# 即使 Windows 开启 core.autocrlf，也让 POSIX shell 钩子保留 LF。
+.githooks/* text eol=lf

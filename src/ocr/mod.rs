@@ -780,12 +780,12 @@ mod tests {
     fn format_ocr_lines_preserves_latin_and_mixed_spacing() {
         let lines = vec![
             "Hello   world   from   Rust".to_string(),
-            "欢 迎 使 用 HG Jietu 截 图 工 具".to_string(),
+            "欢 迎 使 用 Glimpt 截 图 工 具".to_string(),
             "  版 本 v1.2 已 发 布  ".to_string(),
         ];
         assert_eq!(
             format_ocr_lines(&lines),
-            "Hello world from Rust\n欢迎使用 HG Jietu 截图工具\n版本 v1.2 已发布"
+            "Hello world from Rust\n欢迎使用 Glimpt 截图工具\n版本 v1.2 已发布"
         );
     }
 

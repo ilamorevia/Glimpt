@@ -1,9 +1,10 @@
-//! Entry point for `HG Prism` — lightweight native Windows screenshot, annotation, OCR, and pin tool.
+//! Entry point for Glimpt — lightweight native Windows screenshot, annotation, OCR, and pin tool.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 pub mod annotation;
 pub mod capture;
+mod capture_output;
 pub mod config;
 pub mod ocr;
 pub mod overlay;
@@ -21,6 +22,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -43,27 +45,29 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, IDYES, MB_ICONERROR,
     MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_YESNO, MESSAGEBOX_RESULT,
     MESSAGEBOX_STYLE, MSG, SW_SHOWNORMAL, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONUP,
+    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONUP, WM_TIMER,
     WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
+use crate::capture_output::CaptureOutput;
 use crate::config::AppConfig;
 use crate::overlay::OverlayAction;
 use crate::pin::PinManager;
 use crate::platform::tray::{
     TrayIcon, HOTKEY_ID_CAPTURE, HOTKEY_ID_PIN, HOTKEY_ID_SCROLL, IDM_AUTOSTART, IDM_CAPTURE,
     IDM_CHECK_UPDATE, IDM_CLOSE_ALL_PINS, IDM_DISABLE_CLICKTHROUGH, IDM_EXIT, IDM_HOTKEY_SETTINGS,
-    IDM_OPEN_CONFIG, IDM_PIN_CLIPBOARD, IDM_RELOAD_CONFIG, IDM_SCROLL_CAPTURE, WM_TRAY_ICON,
+    IDM_OPEN_CONFIG, IDM_PIN, IDM_PIN_CLIPBOARD, IDM_RELOAD_CONFIG, IDM_SCROLL_CAPTURE,
+    WM_TRAY_ICON,
 };
 use crate::platform::{clipboard, tray};
-use crate::scroll::ScrollCaptureAction;
+use crate::types::CapturedImage;
 use crate::ui::hotkey_window::WM_HOTKEYS_UPDATED;
 use crate::ui::result_window::WM_PIN_TEXT_REQUEST;
 use crate::updater::{UpdateCheckOutcome, UpdateInfo};
 use crate::win_detect::WindowDetector;
 
-const CONTROLLER_WINDOW_CLASS: PCWSTR = w!("JietuControllerWindow");
-const SINGLE_INSTANCE_MUTEX: PCWSTR = w!("Local\\JietuSnipasteSingleInstanceMutex");
+const CONTROLLER_WINDOW_CLASS: PCWSTR = w!("GlimptControllerWindow");
+const SINGLE_INSTANCE_MUTEX: PCWSTR = w!("Local\\GlimptSingleInstanceMutex");
 const WM_UPDATE_CHECK_DONE: u32 = WM_APP + 310;
 const WM_UPDATE_APPLY_DONE: u32 = WM_APP + 311;
 const RELEASE_NOTES_MAX_CHARS: usize = 400;
@@ -134,14 +138,29 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
+#[derive(Default)]
 struct ControllerState {
     config: AppConfig,
     tray: Option<TrayIcon>,
     pin_manager: PinManager,
     in_capture: bool,
+    last_capture: Option<Rc<CapturedImage>>,
     update_in_progress: bool,
     shutting_down: Arc<AtomicBool>,
     taskbar_created_msg: u32,
+}
+
+impl ControllerState {
+    fn finish_capture(&mut self, delivered: Option<Rc<CapturedImage>>) {
+        self.in_capture = false;
+        // 只保留本次运行最后一次成功输出的图像；取消、失败、OCR 和取色均不替换它。
+        if let Some(image) = delivered {
+            self.last_capture = Some(image);
+            if let Some(tray) = self.tray.as_mut() {
+                tray.play_shutter();
+            }
+        }
+    }
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -219,13 +238,11 @@ fn format_release_notes_for_dialog(raw: &str, max_chars: usize) -> String {
                 break;
             }
             let heading_key = heading.trim_end_matches(['：', ':']).trim();
-            if heading_key.is_empty() || heading_key == "更新内容" || heading_key == "更新说明" {
+            if heading_key.is_empty() || heading_key == "更新内容" || heading_key == "更新说明"
+            {
                 continue;
             }
-            let stripped = heading
-                .replace("**", "")
-                .replace("__", "")
-                .replace('`', "");
+            let stripped = heading.replace("**", "").replace("__", "").replace('`', "");
             if !stripped.is_empty() {
                 cleaned_lines.push(stripped);
                 prev_blank = false;
@@ -330,11 +347,7 @@ fn with_controller_state<R>(
     Some(f(cell))
 }
 
-fn spawn_silent_startup_update_check(
-    hwnd: HWND,
-    cfg: AppConfig,
-    shutting_down: Arc<AtomicBool>,
-) {
+fn spawn_silent_startup_update_check(hwnd: HWND, cfg: AppConfig, shutting_down: Arc<AtomicBool>) {
     let hwnd_raw = hwnd.0 as usize;
     thread::spawn(move || {
         thread::sleep(Duration::from_secs(5));
@@ -369,7 +382,7 @@ fn trigger_check_for_updates(hwnd: HWND, cell: &RefCell<ControllerState>) {
         };
         if state.update_in_progress {
             drop(state);
-            tray::show_balloon_tip(hwnd, "HG Prism", "正在检查或下载更新，请稍候...");
+            tray::show_balloon_tip(hwnd, "Glimpt", "正在检查或下载更新，请稍候...");
             return;
         }
         state.update_in_progress = true;
@@ -420,7 +433,7 @@ fn start_update_download_and_apply(hwnd: HWND, info: UpdateInfo) {
 
     tray::show_balloon_tip(
         hwnd,
-        "HG Prism",
+        "Glimpt",
         &format!("正在下载更新 v{}...", info.version),
     );
 
@@ -473,7 +486,7 @@ fn handle_update_check_done(hwnd: HWND) {
                 if !busy {
                     tray::show_balloon_tip(
                         hwnd,
-                        "HG Prism 发现新版本",
+                        "Glimpt 发现新版本",
                         &format!(
                             "检测到新版本 v{}（当前 v{}），右键托盘点击「检查更新」即可一键升级。",
                             info.version,
@@ -490,8 +503,8 @@ fn handle_update_check_done(hwnd: HWND) {
             Ok(UpdateCheckOutcome::NotConfigured) => {
                 let resp = show_message_box(
                     hwnd,
-                    "HG Prism — 检查更新",
-                    "尚未配置自动更新源。\n\n请在配置文件中设置 update_repo（例如 \"owner/jietu\"）或 update_manifest_url。\n\n是否立即打开配置文件？",
+                    "Glimpt — 检查更新",
+                    "尚未配置自动更新源。\n\n请在配置文件中设置可信的 update_repo（例如 \"ilamorevia/glimpt\"）或 update_manifest_url。\n\n是否立即打开配置文件？",
                     MB_YESNO | MB_ICONINFORMATION,
                 );
                 set_update_in_progress(hwnd, false);
@@ -504,8 +517,8 @@ fn handle_update_check_done(hwnd: HWND) {
             Ok(UpdateCheckOutcome::UpToDate { current }) => {
                 let _ = show_message_box(
                     hwnd,
-                    "HG Prism — 检查更新",
-                    &format!("HG Prism 当前已是最新版本 (v{current})。"),
+                    "Glimpt — 检查更新",
+                    &format!("Glimpt 当前已是最新版本 (v{current})。"),
                     MB_OK | MB_ICONINFORMATION,
                 );
                 set_update_in_progress(hwnd, false);
@@ -514,7 +527,7 @@ fn handle_update_check_done(hwnd: HWND) {
                 let prompt = format_update_available_prompt(&info, updater::CURRENT_VERSION);
                 let resp = show_message_box(
                     hwnd,
-                    "HG Prism — 发现新版本",
+                    "Glimpt — 发现新版本",
                     &prompt,
                     MB_YESNO | MB_ICONINFORMATION,
                 );
@@ -528,7 +541,7 @@ fn handle_update_check_done(hwnd: HWND) {
             Err(err) => {
                 let _ = show_message_box(
                     hwnd,
-                    "HG Prism — 检查更新",
+                    "Glimpt — 检查更新",
                     &format!("检查更新失败：{err}"),
                     MB_OK | MB_ICONWARNING,
                 );
@@ -555,7 +568,7 @@ fn handle_update_apply_done(hwnd: HWND) {
             set_update_in_progress(hwnd, false);
             let _ = show_message_box(
                 hwnd,
-                "HG Prism — 自动更新",
+                "Glimpt — 自动更新",
                 &format!("自动更新失败：{err}"),
                 MB_OK | MB_ICONERROR,
             );
@@ -563,132 +576,39 @@ fn handle_update_apply_done(hwnd: HWND) {
     }
 }
 
-fn dispatch_scroll_action(
-    hwnd: HWND,
-    cell: &RefCell<ControllerState>,
-    result: Result<ScrollCaptureAction, String>,
-    cfg: &AppConfig,
-) {
-    match result {
-        Ok(ScrollCaptureAction::Cancelled) => {}
-        Ok(ScrollCaptureAction::CopyToClipboard(img)) => {
-            let _ = clipboard::copy_image_to_clipboard(&img);
-        }
-        Ok(ScrollCaptureAction::SaveToFile(img)) => {
-            // Keep RefCell unborrowed across the modal Save As dialog.
-            if let Some(path) = tray::show_save_image_dialog(hwnd, &cfg.default_save_format) {
-                let _ = tray::save_image_to_file(&img, &path, cfg.jpeg_quality);
-            }
-        }
-        Ok(ScrollCaptureAction::PinToScreen {
-            image,
-            screen_x,
-            screen_y,
-        }) => {
-            if let Ok(mut state) = cell.try_borrow_mut() {
-                let st = &mut *state;
-                let _ = st
-                    .pin_manager
-                    .create_pin(image, screen_x, screen_y, &st.config);
-            }
-        }
-        Err(err) => {
-            tray::show_balloon_tip(hwnd, "HG Prism 滚动截图", &format!("滚动截图失败：{err}"));
-        }
-    }
+enum CaptureMode {
+    Standard,
+    Scrolling,
 }
 
-fn trigger_scroll_capture(hwnd: HWND, cell: &RefCell<ControllerState>) {
-    let cfg = {
-        let Ok(mut state) = cell.try_borrow_mut() else {
-            return;
-        };
-        if state.in_capture {
-            return;
-        }
-        state.in_capture = true;
-        state.config.clone()
-    };
-
+fn run_capture(hwnd: HWND, mode: CaptureMode, cfg: &AppConfig) -> Option<CaptureOutput> {
     let detector = WindowDetector::snapshot(None);
-    let selected_region = match capture::capture_virtual_screen() {
-        Ok(screen) => overlay::run_scroll_region_selector(screen, detector, &cfg)
-            .ok()
-            .flatten(),
-        Err(_) => None,
+    let screen = capture::capture_virtual_screen().ok()?;
+    let action = match mode {
+        CaptureMode::Standard => overlay::run_capture_overlay(screen, detector, cfg).ok()?,
+        CaptureMode::Scrolling => OverlayAction::StartScrollCapture {
+            region_screen: overlay::run_scroll_region_selector(screen, detector, cfg).ok()??,
+        },
     };
-
-    let scroll_result = selected_region.map(|region| scroll::run_scroll_capture(region, &cfg));
-
-    if let Ok(mut state) = cell.try_borrow_mut() {
-        state.in_capture = false;
-    }
-
-    if let Some(res) = scroll_result {
-        dispatch_scroll_action(hwnd, cell, res, &cfg);
-    }
-}
-
-fn trigger_capture(hwnd: HWND, cell: &RefCell<ControllerState>) {
-    let cfg = {
-        let Ok(mut state) = cell.try_borrow_mut() else {
-            return;
-        };
-        if state.in_capture {
-            return;
-        }
-        state.in_capture = true;
-        state.config.clone()
-    };
-
-    // Snapshot windows and capture desktop before creating the overlay window,
-    // with no RefCell borrow held across the modal overlay message loop.
-    let detector = WindowDetector::snapshot(None);
-    let action = match capture::capture_virtual_screen() {
-        Ok(screen) => overlay::run_capture_overlay(screen, detector, &cfg)
-            .unwrap_or(OverlayAction::Cancelled),
-        Err(_) => OverlayAction::Cancelled,
-    };
-
-    if let OverlayAction::StartScrollCapture { region_screen } = action {
-        // Keep in_capture true (with no RefCell borrow held) across the scroll capture session.
-        let scroll_res = scroll::run_scroll_capture(region_screen, &cfg);
-        if let Ok(mut state) = cell.try_borrow_mut() {
-            state.in_capture = false;
-        }
-        dispatch_scroll_action(hwnd, cell, scroll_res, &cfg);
-        return;
-    }
-
-    if let Ok(mut state) = cell.try_borrow_mut() {
-        state.in_capture = false;
-    }
-
     match action {
-        OverlayAction::Cancelled => {}
-        OverlayAction::CopyToClipboard(img) => {
-            let _ = clipboard::copy_image_to_clipboard(&img);
-        }
-        OverlayAction::SaveToFile(img) => {
-            // Keep RefCell unborrowed across the modal Save As dialog.
-            if let Some(path) = tray::show_save_image_dialog(hwnd, &cfg.default_save_format) {
-                let _ = tray::save_image_to_file(&img, &path, cfg.jpeg_quality);
-            }
-        }
-        OverlayAction::PinToScreen {
-            image,
-            screen_x,
-            screen_y,
-        } => {
-            if let Ok(mut state) = cell.try_borrow_mut() {
-                let st = &mut *state;
-                let _ = st
-                    .pin_manager
-                    .create_pin(image, screen_x, screen_y, &st.config);
+        OverlayAction::Cancelled => None,
+        OverlayAction::Output(output) => Some(output),
+        OverlayAction::StartScrollCapture { region_screen } => {
+            match scroll::run_scroll_capture(region_screen, cfg) {
+                Ok(output) => Some(output),
+                Err(err) => {
+                    tray::show_balloon_tip(
+                        hwnd,
+                        "Glimpt 滚动截图",
+                        &format!("滚动截图失败：{err}"),
+                    );
+                    None
+                }
             }
         }
         OverlayAction::CopyColor(color_text) => {
-            let _ = clipboard::copy_text_to_clipboard(&color_text);
+            let _ = clipboard::copy_text_to_clipboard(hwnd, &color_text);
+            None
         }
         OverlayAction::Ocr {
             image,
@@ -699,10 +619,49 @@ fn trigger_capture(hwnd: HWND, cell: &RefCell<ControllerState>) {
                 Ok(_) => "未识别到文字".to_string(),
                 Err(err) => format!("OCR 识别失败：{err}"),
             };
-            ui::result_window::show_ocr_result_window(hwnd, text, auto_translate, cfg);
+            ui::result_window::show_ocr_result_window(hwnd, text, auto_translate, cfg.clone());
+            None
         }
-        OverlayAction::StartScrollCapture { .. } => {}
     }
+}
+
+fn trigger_capture(hwnd: HWND, mode: CaptureMode) {
+    let Some(cfg) = with_controller_state(hwnd, |cell| {
+        let mut state = cell.try_borrow_mut().ok()?;
+        if state.in_capture {
+            return None;
+        }
+        state.in_capture = true;
+        if let Some(tray) = state.tray.as_mut() {
+            tray.stop_shutter();
+        }
+        Some(state.config.clone())
+    })
+    .flatten() else {
+        return;
+    };
+
+    // 选区、滚动和另存为都会处理嵌套消息，保持截图标记但不跨消息循环借用控制器。
+    let delivered = run_capture(hwnd, mode, &cfg).and_then(|output| {
+        output.deliver(
+            cfg.jpeg_quality,
+            || tray::show_save_image_dialog(hwnd, &cfg.default_save_format),
+            |image| clipboard::copy_image_to_clipboard(hwnd, image),
+            |image, x, y| {
+                with_controller_state(hwnd, |cell| {
+                    let mut state = cell.try_borrow_mut().map_err(|e| e.to_string())?;
+                    state.pin_manager.create_pin(image, x, y, &cfg)
+                })
+                .ok_or_else(|| "capture window closed".to_string())?
+            },
+        )
+    });
+
+    with_controller_state(hwnd, |cell| {
+        if let Ok(mut state) = cell.try_borrow_mut() {
+            state.finish_capture(delivered);
+        }
+    });
 }
 
 fn trigger_pin_ocr_text(cell: &RefCell<ControllerState>) {
@@ -712,6 +671,10 @@ fn trigger_pin_ocr_text(cell: &RefCell<ControllerState>) {
     let Ok(img) = pin::render_text_to_pin_image(&text) else {
         return;
     };
+    pin_at_cursor(cell, Rc::new(img));
+}
+
+fn pin_at_cursor(cell: &RefCell<ControllerState>, img: Rc<CapturedImage>) {
     let mut pt = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut pt);
@@ -731,13 +694,13 @@ fn register_hotkeys_with_feedback(hwnd: HWND, cfg: &AppConfig, success_msg: Opti
     match tray::register_app_hotkeys(hwnd, cfg) {
         Ok(()) => {
             if let Some(msg) = success_msg {
-                tray::show_balloon_tip(hwnd, "HG Prism", msg);
+                tray::show_balloon_tip(hwnd, "Glimpt", msg);
             }
         }
         Err(err_msg) => {
             tray::show_balloon_tip(
                 hwnd,
-                "HG Prism 热键冲突",
+                "Glimpt 热键冲突",
                 &format!(
                     "部分快捷键注册失败，可能已被其他程序占用：{err_msg}\n请右键托盘打开快捷键设置或配置文件修改。"
                 ),
@@ -746,30 +709,43 @@ fn register_hotkeys_with_feedback(hwnd: HWND, cfg: &AppConfig, success_msg: Opti
     }
 }
 
-fn trigger_pin_clipboard(cell: &RefCell<ControllerState>) {
-    let img = if let Ok(Some(img)) = clipboard::read_image_from_clipboard() {
-        img
-    } else if let Ok(Some(text)) = clipboard::read_text_from_clipboard() {
-        match pin::render_text_to_pin_image(&text) {
-            Ok(card) => card,
-            Err(_) => return,
+enum PinSource {
+    LatestOrClipboard,
+    Clipboard,
+}
+
+fn select_pin_image(
+    cell: &RefCell<ControllerState>,
+    source: PinSource,
+    read_image: impl FnOnce() -> Result<Option<CapturedImage>, String>,
+    read_text: impl FnOnce() -> Result<Option<String>, String>,
+) -> Option<Rc<CapturedImage>> {
+    {
+        let state = cell.try_borrow().ok()?;
+        // 截图过程中不弹出旧贴图，避免滚动采集把它拼进长图。
+        if state.in_capture {
+            return None;
         }
-    } else {
-        return;
-    };
-
-    let mut pt = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut pt);
+        if let (PinSource::LatestOrClipboard, Some(image)) = (source, &state.last_capture) {
+            return Some(Rc::clone(image));
+        }
     }
-    let screen_x = pt.x - (img.width as i32) / 2;
-    let screen_y = pt.y - (img.height as i32) / 2;
+    // 读取剪贴板前释放控制器借用。遇到同时含有图文的内容时优先贴出图片。
+    if let Ok(Some(image)) = read_image() {
+        return Some(Rc::new(image));
+    }
+    let text = read_text().ok()??;
+    pin::render_text_to_pin_image(&text).ok().map(Rc::new)
+}
 
-    if let Ok(mut state) = cell.try_borrow_mut() {
-        let st = &mut *state;
-        let _ = st
-            .pin_manager
-            .create_pin(img, screen_x, screen_y, &st.config);
+fn trigger_pin(cell: &RefCell<ControllerState>, source: PinSource) {
+    if let Some(image) = select_pin_image(
+        cell,
+        source,
+        clipboard::read_image_from_clipboard,
+        clipboard::read_text_from_clipboard,
+    ) {
+        pin_at_cursor(cell, image);
     }
 }
 
@@ -782,10 +758,10 @@ fn toggle_autostart(hwnd: HWND) {
             } else {
                 "已关闭开机自动启动"
             };
-            tray::show_balloon_tip(hwnd, "HG Prism", msg);
+            tray::show_balloon_tip(hwnd, "Glimpt", msg);
         }
         Err(err) => {
-            tray::show_balloon_tip(hwnd, "HG Prism", &format!("设置开机自动启动失败：{err}"));
+            tray::show_balloon_tip(hwnd, "Glimpt", &format!("设置开机自动启动失败：{err}"));
         }
     }
 }
@@ -880,17 +856,25 @@ unsafe extern "system" fn controller_wnd_proc(
     match msg {
         WM_HOTKEY => {
             match wparam.0 as i32 {
-                HOTKEY_ID_CAPTURE => trigger_capture(hwnd, cell),
-                HOTKEY_ID_PIN => trigger_pin_clipboard(cell),
-                HOTKEY_ID_SCROLL => trigger_scroll_capture(hwnd, cell),
+                HOTKEY_ID_CAPTURE => trigger_capture(hwnd, CaptureMode::Standard),
+                HOTKEY_ID_PIN => trigger_pin(cell, PinSource::LatestOrClipboard),
+                HOTKEY_ID_SCROLL => trigger_capture(hwnd, CaptureMode::Scrolling),
                 _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == tray::SHUTTER_TIMER_ID => {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                if let Some(tray) = state.tray.as_mut() {
+                    tray.tick_shutter();
+                }
             }
             LRESULT(0)
         }
         WM_TRAY_ICON => {
             let event = (lparam.0 & 0xFFFF) as u32;
             match event {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => trigger_capture(hwnd, cell),
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => trigger_capture(hwnd, CaptureMode::Standard),
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
                     let cfg_opt = cell
                         .try_borrow()
@@ -912,9 +896,10 @@ unsafe extern "system" fn controller_wnd_proc(
         WM_COMMAND => {
             let cmd = (wparam.0 & 0xFFFF) as u32;
             match cmd {
-                IDM_CAPTURE => trigger_capture(hwnd, cell),
-                IDM_SCROLL_CAPTURE => trigger_scroll_capture(hwnd, cell),
-                IDM_PIN_CLIPBOARD => trigger_pin_clipboard(cell),
+                IDM_CAPTURE => trigger_capture(hwnd, CaptureMode::Standard),
+                IDM_SCROLL_CAPTURE => trigger_capture(hwnd, CaptureMode::Scrolling),
+                IDM_PIN => trigger_pin(cell, PinSource::LatestOrClipboard),
+                IDM_PIN_CLIPBOARD => trigger_pin(cell, PinSource::Clipboard),
                 IDM_DISABLE_CLICKTHROUGH => {
                     if let Ok(mut state) = cell.try_borrow_mut() {
                         state.pin_manager.disable_all_click_through();
@@ -935,6 +920,7 @@ unsafe extern "system" fn controller_wnd_proc(
                 IDM_OPEN_CONFIG => open_config_file(hwnd, cell),
                 IDM_RELOAD_CONFIG => reload_config_and_hotkeys(hwnd, cell, "配置已重新加载"),
                 IDM_CHECK_UPDATE => trigger_check_for_updates(hwnd, cell),
+                tray::IDM_ABOUT => ui::about_window::show_about_window(hwnd),
                 IDM_EXIT => {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -1003,12 +989,9 @@ fn main() {
 
     let state = Box::new(RefCell::new(ControllerState {
         config: cfg.clone(),
-        tray: None,
-        pin_manager: PinManager::new(),
-        in_capture: false,
-        update_in_progress: false,
         shutting_down: Arc::clone(&shutting_down),
         taskbar_created_msg,
+        ..Default::default()
     }));
     let state_ptr = Box::into_raw(state);
 
@@ -1016,7 +999,7 @@ fn main() {
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
             CONTROLLER_WINDOW_CLASS,
-            w!("HG Prism"),
+            w!("Glimpt"),
             WS_POPUP,
             0,
             0,
@@ -1060,11 +1043,104 @@ fn main() {
             DispatchMessageW(&msg);
         }
     }
+    capture::dxgi::release_thread_session();
+    render::d2d::release_thread_factories();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_image(height: u32) -> CapturedImage {
+        CapturedImage {
+            origin_x: 0,
+            origin_y: 0,
+            width: 1,
+            height,
+            bgra: vec![255; height as usize * 4],
+        }
+    }
+
+    #[test]
+    fn pin_reuses_the_last_success_even_after_cancellation() {
+        let cell = RefCell::new(ControllerState::default());
+        let pin = || {
+            select_pin_image(
+                &cell,
+                PinSource::LatestOrClipboard,
+                || unreachable!(),
+                || unreachable!(),
+            )
+        };
+        let first = Rc::new(sample_image(1));
+        cell.borrow_mut().finish_capture(Some(Rc::clone(&first)));
+        assert!(Rc::ptr_eq(&pin().unwrap(), &first));
+        cell.borrow_mut().in_capture = true;
+        assert!(pin().is_none());
+        cell.borrow_mut().finish_capture(None);
+        assert!(Rc::ptr_eq(&pin().unwrap(), &first));
+
+        let scrolling = Rc::new(sample_image(2048));
+        cell.borrow_mut()
+            .finish_capture(Some(Rc::clone(&scrolling)));
+        assert!(Rc::ptr_eq(&pin().unwrap(), &scrolling));
+        let from_menu = select_pin_image(
+            &cell,
+            PinSource::Clipboard,
+            || Ok(Some(sample_image(2))),
+            || unreachable!(),
+        );
+        assert_eq!(from_menu.unwrap().height, 2);
+        assert!(Rc::ptr_eq(&pin().unwrap(), &scrolling));
+    }
+
+    #[test]
+    fn pin_without_capture_uses_clipboard_image_then_text_without_caching_them() {
+        let cell = RefCell::new(ControllerState::default());
+        let image = select_pin_image(
+            &cell,
+            PinSource::LatestOrClipboard,
+            || Ok(Some(sample_image(3))),
+            || unreachable!(),
+        );
+        assert_eq!(image.as_deref(), Some(&sample_image(3)));
+        let card = select_pin_image(
+            &cell,
+            PinSource::LatestOrClipboard,
+            || Ok(None),
+            || Ok(Some("剪贴板文字".into())),
+        )
+        .unwrap();
+        assert!(card.width > 1 && card.height > 1);
+        assert!(select_pin_image(
+            &cell,
+            PinSource::LatestOrClipboard,
+            || Ok(None),
+            || Ok(None),
+        )
+        .is_none());
+    }
+
+    #[test]
+    #[ignore = "需要 Windows 桌面，且 F1、F2、F3 未被其他程序占用"]
+    fn windows_default_hotkeys_and_repeated_pins() {
+        // 仅在当前测试线程短暂注册热键，不模拟键盘输入、不截取桌面或读写系统剪贴板。
+        let cfg = AppConfig::default();
+        let registered = tray::register_app_hotkeys(HWND::default(), &cfg);
+        tray::unregister_app_hotkeys(HWND::default());
+        registered.expect("注册 F1 / F2 / F3");
+
+        let _com = ComGuard::init();
+        let cell = RefCell::new(ControllerState::default());
+        cell.borrow_mut()
+            .finish_capture(Some(Rc::new(sample_image(16))));
+        for expected in 1..=2 {
+            trigger_pin(&cell, PinSource::LatestOrClipboard);
+            assert_eq!(cell.borrow().pin_manager.count(), expected);
+        }
+        cell.borrow_mut().pin_manager.close_all();
+        assert_eq!(cell.borrow().pin_manager.count(), 0);
+    }
 
     #[test]
     fn truncate_release_notes_handles_empty_short_and_multibyte_text() {
@@ -1096,11 +1172,11 @@ Write-Host "should be ignored"
 
 ## 下载与完整性校验
 
-- **Windows 64 位单文件免安装版**：`HGPrism.exe`
+- **Windows 64 位单文件免安装版**：`Glimpt.exe`
 - **SHA-256 校验值**：`474466d01ccb586feade450b022e68e9175b99d36c53b41979d8354f7257dfb9`
 
 ```powershell
-(Get-FileHash .\HGPrism.exe -Algorithm SHA256).Hash.ToLower()
+(Get-FileHash .\Glimpt.exe -Algorithm SHA256).Hash.ToLower()
 ```
 "#;
         let formatted = format_release_notes_for_dialog(raw, 400);
@@ -1131,9 +1207,10 @@ Write-Host "should be ignored"
     fn format_update_available_prompt_includes_versions_and_notes() {
         let info = UpdateInfo {
             version: "1.1.0".to_string(),
-            notes: "### 更新内容\n\n- **修复**若干 `HDR` 问题\n\n---\n\n## 下载与完整性校验\n`hash`"
-                .to_string(),
-            download_url: "https://example.com/HGPrism.exe".to_string(),
+            notes:
+                "### 更新内容\n\n- **修复**若干 `HDR` 问题\n\n---\n\n## 下载与完整性校验\n`hash`"
+                    .to_string(),
+            download_url: "https://example.com/Glimpt.exe".to_string(),
             sha256_url: None,
             sha256_hex: None,
             html_url: "https://example.com/releases/v1.1.0".to_string(),
@@ -1156,7 +1233,7 @@ Write-Host "should be ignored"
         assert!(!has_update_source(&cfg));
         cfg.update_repo = "  ".to_string();
         assert!(!has_update_source(&cfg));
-        cfg.update_repo = "owner/jietu".to_string();
+        cfg.update_repo = "owner/glimpt".to_string();
         assert!(has_update_source(&cfg));
         cfg.update_repo.clear();
         cfg.update_manifest_url = "https://example.com/latest.json".to_string();
