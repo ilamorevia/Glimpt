@@ -81,10 +81,7 @@ struct CachedAdapter {
 struct DxgiSession {
     factory: IDXGIFactory1,
     adapters: Vec<CachedAdapter>,
-    origin_x: i32,
-    origin_y: i32,
-    width: u32,
-    height: u32,
+    desktop: RectI,
 }
 
 // Glimpt invokes `capture_virtual_screen()` from the main STA UI thread, so a
@@ -132,6 +129,19 @@ impl Drop for TextureUnmapGuard<'_> {
 /// unsupported pixel format, or unrecoverable device loss) so callers can fall
 /// back to GDI.
 pub fn capture_dxgi() -> Result<CapturedImage, String> {
+    capture_cached(None)
+}
+
+/// 以虚拟桌面物理像素坐标抓取选区。空选区或超出桌面边界时返回错误，不改变请求尺寸。
+pub fn capture_region_dxgi(region: RectI) -> Result<CapturedImage, String> {
+    let region = region.normalized();
+    if region.is_empty() {
+        return Err("DXGI 选区不能为空".into());
+    }
+    capture_cached(Some(region))
+}
+
+fn capture_cached(region: Option<RectI>) -> Result<CapturedImage, String> {
     DXGI_SESSION.with(|cell| {
         let mut slot = cell.borrow_mut();
 
@@ -150,7 +160,7 @@ pub fn capture_dxgi() -> Result<CapturedImage, String> {
         }
 
         let first_attempt = match slot.as_mut() {
-            Some(session) => capture_with_session(session),
+            Some(session) => capture_with_session(session, region),
             None => unreachable!("session is always initialized above"),
         };
 
@@ -164,7 +174,7 @@ pub fn capture_dxgi() -> Result<CapturedImage, String> {
                 let mut fresh = build_session().map_err(|rebuild_err| {
                     format!("{first_err}; DXGI session rebuild failed: {rebuild_err}")
                 })?;
-                match capture_with_session(&mut fresh) {
+                match capture_with_session(&mut fresh, region) {
                     Ok(image) => {
                         *slot = Some(fresh);
                         Ok(image)
@@ -180,40 +190,6 @@ pub fn capture_dxgi() -> Result<CapturedImage, String> {
             }
         }
     })
-}
-
-/// Captures a specific screen region (in virtual desktop coordinates) via the cached
-/// DXGI Desktop Duplication session and crops cleanly to `region`.
-pub fn capture_region_dxgi(region: RectI) -> Result<CapturedImage, String> {
-    let r = region.normalized();
-    if r.is_empty() {
-        return Err(format!(
-            "cannot capture empty region: {}x{}",
-            r.width(),
-            r.height()
-        ));
-    }
-
-    let full = capture_dxgi()?;
-    let local = RectI::new(
-        r.left.saturating_sub(full.origin_x),
-        r.top.saturating_sub(full.origin_y),
-        r.right.saturating_sub(full.origin_x),
-        r.bottom.saturating_sub(full.origin_y),
-    );
-    let cropped = full
-        .crop(local)
-        .ok_or_else(|| "requested region lies outside DXGI virtual desktop".to_string())?;
-    if cropped.width != r.width() as u32 || cropped.height != r.height() as u32 {
-        return Err(format!(
-            "DXGI cropped dimensions ({}x{}) did not match requested region ({}x{})",
-            cropped.width,
-            cropped.height,
-            r.width(),
-            r.height()
-        ));
-    }
-    Ok(cropped)
 }
 
 fn utf16_z_slice(buf: &[u16]) -> &[u16] {
@@ -389,16 +365,10 @@ fn build_session() -> Result<DxgiSession, String> {
         return Err("no desktop-attached DXGI outputs found".to_string());
     }
 
-    let width = (max_right - min_left) as u32;
-    let height = (max_bottom - min_top) as u32;
-
     Ok(DxgiSession {
         factory,
         adapters,
-        origin_x: min_left,
-        origin_y: min_top,
-        width,
-        height,
+        desktop: RectI::new(min_left, min_top, max_right, max_bottom),
     })
 }
 
@@ -456,12 +426,19 @@ fn create_duplication(
         .map_err(|e| format!("IDXGIOutput1::DuplicateOutput failed: {e}"))
 }
 
-fn capture_with_session(session: &mut DxgiSession) -> Result<CapturedImage, String> {
-    let dst_stride = (session.width as usize)
+fn capture_with_session(
+    session: &mut DxgiSession,
+    region: Option<RectI>,
+) -> Result<CapturedImage, String> {
+    let region = region.unwrap_or(session.desktop);
+    if region.intersect(&session.desktop) != region {
+        return Err("DXGI 选区超出虚拟桌面".into());
+    }
+    let dst_stride = (region.width() as usize)
         .checked_mul(4)
         .ok_or_else(|| "DXGI virtual screen stride overflow".to_string())?;
     let total_bytes = dst_stride
-        .checked_mul(session.height as usize)
+        .checked_mul(region.height() as usize)
         .ok_or_else(|| "DXGI virtual screen buffer size overflow".to_string())?;
 
     // Initialize dead space between monitors to opaque black (B=0, G=0, R=0, A=255).
@@ -470,11 +447,11 @@ fn capture_with_session(session: &mut DxgiSession) -> Result<CapturedImage, Stri
         px[3] = 0xFF;
     }
 
-    // Refresh per-monitor SDR white levels periodically when any cached output is HDR
-    // so live adjustments to Windows' "SDR content brightness" slider take effect.
+    // 只在本次选区涉及 HDR 屏幕时，定期查询 Windows 的 SDR 内容亮度。
     let needs_sdr_refresh = session.adapters.iter().any(|adapter| {
         adapter.outputs.iter().any(|o| {
             o.format == DXGI_FORMAT_R16G16B16A16_FLOAT
+                && !o.bounds.intersect(&region).is_empty()
                 && o.sdr_white_queried_at.elapsed() >= SDR_WHITE_REFRESH_INTERVAL
         })
     });
@@ -491,24 +468,25 @@ fn capture_with_session(session: &mut DxgiSession) -> Result<CapturedImage, Stri
 
     for adapter in &mut session.adapters {
         for output in &mut adapter.outputs {
+            // 静止的其他屏幕每次等待可能多耗 15 ms，必须在 AcquireNextFrame 之前过滤。
+            if output.bounds.intersect(&region).is_empty() {
+                continue;
+            }
             capture_cached_output(
                 &adapter.device,
                 &adapter.context,
                 output,
-                session.origin_x,
-                session.origin_y,
-                session.width,
-                session.height,
+                region,
                 &mut bgra,
             )?;
         }
     }
 
     Ok(CapturedImage {
-        origin_x: session.origin_x,
-        origin_y: session.origin_y,
-        width: session.width,
-        height: session.height,
+        origin_x: region.left,
+        origin_y: region.top,
+        width: region.width() as u32,
+        height: region.height() as u32,
         bgra,
     })
 }
@@ -522,38 +500,26 @@ fn is_supported_format(format: DXGI_FORMAT) -> bool {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn capture_cached_output(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     output: &mut CachedOutput,
-    origin_x: i32,
-    origin_y: i32,
-    dst_width: u32,
-    dst_height: u32,
+    region: RectI,
     dst_bgra: &mut [u8],
 ) -> Result<(), String> {
     if output.has_valid_frame && output.staging.is_some() {
-        return capture_warm_output(
-            device, context, output, origin_x, origin_y, dst_width, dst_height, dst_bgra,
-        );
+        return capture_warm_output(device, context, output, region, dst_bgra);
     }
 
-    capture_cold_output(
-        device, context, output, origin_x, origin_y, dst_width, dst_height, dst_bgra,
-    )
+    capture_cold_output(device, context, output, region, dst_bgra)
 }
 
 /// Fast path when we already have a populated staging texture from a previous capture.
-#[allow(clippy::too_many_arguments)]
 fn capture_warm_output(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     output: &mut CachedOutput,
-    origin_x: i32,
-    origin_y: i32,
-    dst_width: u32,
-    dst_height: u32,
+    region: RectI,
     dst_bgra: &mut [u8],
 ) -> Result<(), String> {
     let mut got_fresh_frame = false;
@@ -625,22 +591,16 @@ fn capture_warm_output(
         }
     }
 
-    let _ = blit_staging_to_bgra(
-        context, output, origin_x, origin_y, dst_width, dst_height, dst_bgra,
-    )?;
+    let _ = blit_staging_to_bgra(context, output, region, dst_bgra)?;
     Ok(())
 }
 
 /// Initial acquisition path for a freshly constructed output duplication.
-#[allow(clippy::too_many_arguments)]
 fn capture_cold_output(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     output: &mut CachedOutput,
-    origin_x: i32,
-    origin_y: i32,
-    dst_width: u32,
-    dst_height: u32,
+    region: RectI,
     dst_bgra: &mut [u8],
 ) -> Result<(), String> {
     let deadline = Instant::now() + COLD_MAX_ACQUIRE_DURATION;
@@ -695,9 +655,7 @@ fn capture_cold_output(
             )?;
         }
 
-        let has_nonzero_rgb = blit_staging_to_bgra(
-            context, output, origin_x, origin_y, dst_width, dst_height, dst_bgra,
-        )?;
+        let has_nonzero_rgb = blit_staging_to_bgra(context, output, region, dst_bgra)?;
         captured_any_frame = true;
 
         // If the first frame has non-zero content or a real present timestamp, we are done.
@@ -781,14 +739,10 @@ fn copy_frame_to_staging(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn blit_staging_to_bgra(
     context: &ID3D11DeviceContext,
     output: &CachedOutput,
-    origin_x: i32,
-    origin_y: i32,
-    dst_width: u32,
-    dst_height: u32,
+    region: RectI,
     dst_bgra: &mut [u8],
 ) -> Result<bool, String> {
     let staging_tex = output
@@ -804,53 +758,88 @@ fn blit_staging_to_bgra(
         texture: staging_tex,
     };
 
+    // 整张显示器纹理留给后续全屏截图复用；仅在 Map 有效期内读取选区覆盖的像素。
+    unsafe {
+        blit_region(
+            &mapped,
+            output.bounds,
+            output.format,
+            output.sdr_white_level,
+            region,
+            dst_bgra,
+        )
+    }
+}
+
+/// 将单屏与选区的交集写入选区 BGRA，返回是否读到非黑像素。
+///
+/// # Safety
+/// `mapped` 必须是在本次调用期间仍可读的 `bounds` 大小的映射纹理，像素格式为 `format`，
+/// 行距为 `RowPitch`。映射内存与 `dst_bgra` 不能重叠。
+unsafe fn blit_region(
+    mapped: &D3D11_MAPPED_SUBRESOURCE,
+    bounds: RectI,
+    format: DXGI_FORMAT,
+    sdr_white_level: u32,
+    region: RectI,
+    dst_bgra: &mut [u8],
+) -> Result<bool, String> {
+    let overlap = bounds.intersect(&region);
+    if overlap.is_empty() {
+        return Ok(false);
+    }
     if mapped.pData.is_null() {
         return Err("ID3D11DeviceContext::Map returned null pData".to_string());
     }
 
-    let src_w = output.bounds.width() as usize;
-    let src_h = output.bounds.height() as usize;
-    let offset_x = (output.bounds.left - origin_x) as usize;
-    let offset_y = (output.bounds.top - origin_y) as usize;
-    let src_pitch = mapped.RowPitch as usize;
-
-    let min_row_bytes = match output.format {
-        DXGI_FORMAT_R16G16B16A16_FLOAT => src_w.saturating_mul(8),
-        _ => src_w.saturating_mul(4),
+    let pixel_bytes = match format {
+        DXGI_FORMAT_R16G16B16A16_FLOAT => 8,
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => 4,
+        other => return Err(format!("unsupported cached staging format: {other:?}")),
     };
-    if src_h > 0 && src_pitch < min_row_bytes {
+    let src_pitch = mapped.RowPitch as usize;
+    let min_row_bytes = (bounds.width() as usize).saturating_mul(pixel_bytes);
+    if src_pitch < min_row_bytes {
         return Err(format!(
             "DXGI mapped row pitch ({src_pitch}) is smaller than required row bytes ({min_row_bytes})"
         ));
     }
 
-    let has_nonzero_rgb = match output.format {
-        DXGI_FORMAT_R16G16B16A16_FLOAT => hdr_rgba16f_to_bgra8(
-            mapped.pData as *const u8,
+    // 两侧分别从同一交集换算局部偏移，避免负桌面坐标直接转 usize；源纹理始终按完整行距走行。
+    let src_x = (overlap.left - bounds.left) as usize;
+    let src_y = (overlap.top - bounds.top) as usize;
+    let src_w = overlap.width() as usize;
+    let src_h = overlap.height() as usize;
+    let offset_x = (overlap.left - region.left) as usize;
+    let offset_y = (overlap.top - region.top) as usize;
+    let dst_width = region.width() as usize;
+    let dst_height = region.height() as usize;
+    if src_pitch.saturating_mul(bounds.height() as usize) > isize::MAX as usize
+        || dst_width.saturating_mul(dst_height).saturating_mul(4) > dst_bgra.len()
+    {
+        return Err("DXGI 选区缓冲区尺寸无效".into());
+    }
+    let src = mapped
+        .pData
+        .cast::<u8>()
+        .add(src_y * src_pitch + src_x * pixel_bytes);
+    let has_nonzero_rgb = if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        hdr_rgba16f_to_bgra8(
+            src,
             src_pitch,
             src_w,
             src_h,
             offset_x,
             offset_y,
-            dst_width as usize,
-            dst_height as usize,
+            dst_width,
+            dst_height,
             dst_bgra,
-            sdr_white_level_to_scale(output.sdr_white_level),
-        ),
-        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => blit_mapped_output(
-            mapped.pData as *const u8,
-            src_pitch,
-            src_w,
-            src_h,
-            offset_x,
-            offset_y,
-            dst_width as usize,
-            dst_height as usize,
-            dst_bgra,
-        ),
-        other => {
-            return Err(format!("unsupported cached staging format: {other:?}"));
-        }
+            sdr_white_level_to_scale(sdr_white_level),
+        )
+    } else {
+        blit_mapped_output(
+            src, src_pitch, src_w, src_h, offset_x, offset_y, dst_width, dst_height, dst_bgra,
+        )
     };
 
     Ok(has_nonzero_rgb)
@@ -1244,6 +1233,51 @@ mod tests {
         assert!(capture_region_dxgi(RectI::new(10, 50, 50, 50)).is_err());
     }
 
+    #[test]
+    fn region_blit_clips_staggered_monitors_and_preserves_gaps() {
+        let region = RectI::new(-2, -1, 2, 2);
+        let mut dst = [0, 0, 0, 255].repeat(4 * 3);
+        for (bounds, base) in [(RectI::new(-3, -2, 0, 1), 10), (RectI::new(0, -1, 3, 2), 20)] {
+            // 两块屏幕各 3×3 像素，每行额外留 4 字节，蓝色通道记录像素编号。
+            let mut bytes = [0xCC; 48];
+            for i in 0..9 {
+                let offset = (i / 3) * 16 + (i % 3) * 4;
+                bytes[offset..offset + 4].copy_from_slice(&[base + i as u8, 0, 0, 0]);
+            }
+            let mapped = D3D11_MAPPED_SUBRESOURCE {
+                pData: bytes.as_mut_ptr().cast(),
+                RowPitch: 16,
+                ..Default::default()
+            };
+            assert!(unsafe {
+                blit_region(&mapped, bounds, DXGI_FORMAT_B8G8R8A8_UNORM, 1000, region, &mut dst)
+            }
+            .unwrap());
+        }
+        let expected = [14, 15, 20, 21, 17, 18, 23, 24, 0, 0, 26, 27];
+        for (px, blue) in dst.as_chunks::<4>().0.iter().zip(expected) {
+            assert_eq!(px, &[blue, 0, 0, 255]);
+        }
+    }
+
+    #[test]
+    fn region_blit_skips_unrelated_output_and_rejects_short_buffer() {
+        let mut src = [1u8; 4];
+        let mapped = D3D11_MAPPED_SUBRESOURCE {
+            pData: src.as_mut_ptr().cast(),
+            RowPitch: 4,
+            ..Default::default()
+        };
+        let bounds = RectI::new(0, 0, 1, 1);
+        let mut dst = [7; 4];
+        let mut blit = |region| unsafe {
+            blit_region(&mapped, bounds, DXGI_FORMAT_B8G8R8A8_UNORM, 1000, region, &mut dst)
+        };
+        assert!(!blit(RectI::new(1, 0, 2, 1)).unwrap());
+        assert!(blit(RectI::new(0, 0, 2, 1)).is_err());
+        assert_eq!(dst, [7; 4]);
+    }
+
     fn encode_rgba16f_pixel(r: u16, g: u16, b: u16, a: u16) -> [u8; 8] {
         let mut out = [0u8; 8];
         out[0..2].copy_from_slice(&r.to_le_bytes());
@@ -1251,6 +1285,31 @@ mod tests {
         out[4..6].copy_from_slice(&b.to_le_bytes());
         out[6..8].copy_from_slice(&a.to_le_bytes());
         out
+    }
+
+    #[test]
+    fn region_blit_uses_hdr_pixel_stride_and_padded_pitch() {
+        let mut bytes = [0u8; 84];
+        bytes[36..44].copy_from_slice(&encode_rgba16f_pixel(0x3800, 0, 0, 0));
+        bytes[72..80].copy_from_slice(&encode_rgba16f_pixel(0, 0, 0x7C00, 0));
+        let mapped = D3D11_MAPPED_SUBRESOURCE {
+            pData: bytes.as_mut_ptr().cast(),
+            RowPitch: 28,
+            ..Default::default()
+        };
+        let mut dst = [0; 16];
+        assert!(unsafe {
+            blit_region(
+                &mapped,
+                RectI::new(0, 0, 3, 3),
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                1000,
+                RectI::new(1, 1, 3, 3),
+                &mut dst,
+            )
+        }
+        .unwrap());
+        assert_eq!(dst, [0, 0, 188, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 0, 0, 255]);
     }
 
     #[test]

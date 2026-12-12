@@ -21,7 +21,7 @@ pub fn capture_virtual_screen() -> Result<CapturedImage, String> {
 pub fn capture_region(region: RectI) -> Result<CapturedImage, String> {
     match dxgi::capture_region_dxgi(region) {
         Ok(image) => Ok(image),
-        Err(dxgi_err) => crate::scroll::capture_region_gdi(region).map_err(|gdi_err| {
+        Err(dxgi_err) => gdi::capture_region_gdi(region).map_err(|gdi_err| {
             format!("DXGI region capture failed ({dxgi_err}); GDI fallback failed ({gdi_err})")
         }),
     }

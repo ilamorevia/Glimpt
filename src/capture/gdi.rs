@@ -5,15 +5,15 @@ use std::mem::size_of;
 use std::ptr;
 
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC,
-    HGDIOBJ, SRCCOPY,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC,
+    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS,
+    HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
-use crate::types::CapturedImage;
+use crate::types::{CapturedImage, RectI};
 
 struct ScreenDcGuard(HDC);
 
@@ -27,7 +27,7 @@ impl Drop for ScreenDcGuard {
     }
 }
 
-struct MemDcGuard(HDC);
+pub(crate) struct MemDcGuard(pub HDC);
 
 impl Drop for MemDcGuard {
     fn drop(&mut self) {
@@ -39,7 +39,7 @@ impl Drop for MemDcGuard {
     }
 }
 
-struct BitmapGuard(HBITMAP);
+pub(crate) struct BitmapGuard(pub HBITMAP);
 
 impl Drop for BitmapGuard {
     fn drop(&mut self) {
@@ -51,9 +51,9 @@ impl Drop for BitmapGuard {
     }
 }
 
-struct SelectObjectGuard {
-    dc: HDC,
-    prev: HGDIOBJ,
+pub(crate) struct SelectObjectGuard {
+    pub dc: HDC,
+    pub prev: HGDIOBJ,
 }
 
 impl Drop for SelectObjectGuard {
@@ -72,10 +72,17 @@ pub fn capture_gdi() -> Result<CapturedImage, String> {
     let origin_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
     let width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
     let height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+    capture_region_gdi(RectI::from_xywh(origin_x, origin_y, width, height))
+}
 
+/// 按虚拟桌面物理像素抓取矩形，返回自上而下的 BGRA。空选区、分配或拷贝失败返回错误。
+pub fn capture_region_gdi(region: RectI) -> Result<CapturedImage, String> {
+    let region = region.normalized();
+    let (origin_x, origin_y) = (region.left, region.top);
+    let (width, height) = (region.width(), region.height());
     if width <= 0 || height <= 0 {
         return Err(format!(
-            "GDI virtual screen has invalid dimensions: {width}x{height}"
+            "GDI capture region has invalid dimensions: {width}x{height}"
         ));
     }
 
@@ -116,17 +123,9 @@ pub fn capture_gdi() -> Result<CapturedImage, String> {
     };
 
     let mut bits_ptr: *mut c_void = ptr::null_mut();
-    let hbitmap_raw = unsafe {
-        CreateDIBSection(
-            mem_dc.0,
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits_ptr,
-            None,
-            0,
-        )
-    }
-    .map_err(|e| format!("CreateDIBSection failed: {e}"))?;
+    let hbitmap_raw =
+        unsafe { CreateDIBSection(mem_dc.0, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) }
+            .map_err(|e| format!("CreateDIBSection failed: {e}"))?;
 
     if hbitmap_raw.is_invalid() || bits_ptr.is_null() {
         return Err("CreateDIBSection returned invalid handle or null pixel buffer".to_string());
@@ -159,6 +158,10 @@ pub fn capture_gdi() -> Result<CapturedImage, String> {
 
     let mut bgra = vec![0u8; byte_len];
     unsafe {
+        // DIB 由 GDI 和 CPU 共享，读取前必须确保批处理的 BitBlt 已完成。
+        GdiFlush()
+            .ok()
+            .map_err(|e| format!("GdiFlush failed: {e}"))?;
         ptr::copy_nonoverlapping(bits_ptr as *const u8, bgra.as_mut_ptr(), byte_len);
     }
 
