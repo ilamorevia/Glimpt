@@ -1,8 +1,9 @@
-//! Application configuration, TOML persistence, and hotkey specification parsing.
+//! 管理设置中心与运行时共用的配置、校验和快捷键语法。配置文件只由 ConfigFile 读写。
 
-use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::{Path, PathBuf};
+mod file;
+mod schema;
+
+pub use file::{config_path, ConfigFile};
 
 /// Win32 `RegisterHotKey` modifier flags.
 pub const MOD_ALT: u32 = 0x0001;
@@ -12,15 +13,14 @@ pub const MOD_WIN: u32 = 0x0008;
 
 const HOTKEY_DEFAULTS_VERSION: u8 = 1;
 
-/// Persistent user configuration for Glimpt.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+/// 各模块使用的配置快照。磁盘上的分组和版本由 schema 统一转换。
+#[derive(Clone, PartialEq)]
 pub struct AppConfig {
+    pub theme: String,
     pub capture_hotkey: String,
     pub scroll_hotkey: String,
     pub pin_hotkey: String,
     /// 旧版没有版本标记。新设置保存后，即使用户主动选回旧组合键也不再迁移。
-    #[serde(default)]
     pub hotkey_defaults_version: u8,
     pub ocr_hotkey: String,
     pub translate_hotkey: String,
@@ -40,22 +40,30 @@ pub struct AppConfig {
     pub pin_zoom_step: f32,
     pub pin_opacity_step: f32,
     pub ocr_language: String,
+    pub translate_provider: String,
     pub translate_target_lang: String,
     pub translate_api_url: String,
     pub translate_api_key: String,
+    pub translate_model: String,
     // 旧版自动滚动配置仅供兼容读写。新配置不生成这两项，手动采集不按帧数或滚轮间隔停止。
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub scroll_max_frames: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub scroll_delay_ms: Option<u32>,
     pub update_repo: String,
     pub update_manifest_url: String,
     pub auto_check_updates: bool,
 }
 
+// 诊断、断言失败也不能输出密钥、可能含凭据的 URL 或其他手写配置值。
+impl std::fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppConfig").finish_non_exhaustive()
+    }
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            theme: "system".to_string(),
             capture_hotkey: "F1".to_string(),
             scroll_hotkey: "F2".to_string(),
             pin_hotkey: "F3".to_string(),
@@ -78,9 +86,11 @@ impl Default for AppConfig {
             pin_zoom_step: 0.1,
             pin_opacity_step: 0.1,
             ocr_language: "auto".to_string(),
+            translate_provider: "builtin".to_string(),
             translate_target_lang: "auto".to_string(),
             translate_api_url: String::new(),
             translate_api_key: String::new(),
+            translate_model: "gpt-4o-mini".to_string(),
             scroll_max_frames: None,
             scroll_delay_ms: None,
             update_repo: String::new(),
@@ -90,58 +100,100 @@ impl Default for AppConfig {
     }
 }
 
-/// Returns `%APPDATA%\Glimpt\config.toml`, falling back to `.\Glimpt\config.toml` if `APPDATA` is unset.
-pub fn config_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("Glimpt").join("config.toml")
+impl AppConfig {
+    /// 校验配置格式和取值范围，不联网、不写盘。热键冲突须结合已生效配置和系统注册结果另行判断。
+    pub fn validate(&self) -> Result<(), String> {
+        if !matches!(self.theme.as_str(), "system" | "light" | "dark") {
+            return Err("外观应为 system、light 或 dark。".into());
+        }
+        if !matches!(self.default_save_format.as_str(), "png" | "jpeg") {
+            return Err("截图格式应为 png 或 jpeg。".into());
+        }
+        if !(1..=100).contains(&self.jpeg_quality) {
+            return Err("JPEG 质量应为 1～100。".into());
+        }
+        let hex = self
+            .default_color
+            .strip_prefix('#')
+            .unwrap_or(&self.default_color);
+        if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("标注颜色应为 #RRGGBB 或 #RRGGBBAA。".into());
+        }
+        if !(1.0..=24.0).contains(&self.default_stroke_width) {
+            return Err("标注线宽应为 1～24。".into());
+        }
+        if !(10.0..=96.0).contains(&self.default_font_size) {
+            return Err("标注字号应为 10～96。".into());
+        }
+        if !(2..=100).contains(&self.mosaic_block_size) {
+            return Err("马赛克块大小应为 2～100。".into());
+        }
+        if !(0.02..=0.5).contains(&self.pin_zoom_step)
+            || !(0.02..=0.5).contains(&self.pin_opacity_step)
+        {
+            return Err("贴图缩放和透明度步长应为 2%～50%。".into());
+        }
+        if self.ocr_language.trim().is_empty() || self.ocr_language.contains(char::is_control) {
+            return Err("请选择自动或指定 OCR 语言。".into());
+        }
+        if !matches!(
+            self.translate_target_lang.as_str(),
+            "auto" | "zh-CN" | "en" | "ja" | "ko"
+        ) {
+            return Err("翻译目标语言应为 auto、zh-CN、en、ja 或 ko。".into());
+        }
+        match self.translate_provider.as_str() {
+            "builtin" => {}
+            "custom" => {
+                if !web_url(&self.translate_api_url, true) {
+                    return Err("请填写有效的自定义翻译地址（http:// 或 https://）。".into());
+                }
+                if self.translate_model.trim().is_empty()
+                    || self.translate_model.contains(char::is_control)
+                {
+                    return Err("请填写自定义翻译模型名。".into());
+                }
+            }
+            _ => return Err("翻译服务应为 builtin 或 custom。".into()),
+        }
+        if self.translate_api_key.contains(char::is_control) {
+            return Err("翻译 API Key 不能包含换行或控制字符。".into());
+        }
+        let repo = self.update_repo.trim();
+        let url = self.update_manifest_url.trim();
+        if !repo.is_empty() && crate::updater::validate_repo_slug(repo).is_err() {
+            return Err("更新仓库应为 owner/repo。".into());
+        }
+        if !url.is_empty() && !web_url(url, false) {
+            return Err("更新清单应使用有效的 HTTPS 地址。".into());
+        }
+        if self.auto_check_updates && repo.is_empty() && url.is_empty() {
+            return Err("请先在配置文件中指定更新源，再开启启动检查。".into());
+        }
+        for (label, spec) in self
+            .global_hotkeys()
+            .into_iter()
+            .chain(self.overlay_hotkeys())
+        {
+            if parse_hotkey(spec).is_none() {
+                return Err(format!("「{label}」快捷键格式无效。"));
+            }
+        }
+        Ok(())
+    }
 }
 
-impl AppConfig {
-    /// Loads configuration from `config_path()`, returning `AppConfig::default()` if the file
-    /// does not exist or cannot be parsed.
-    pub fn load_or_default() -> Self {
-        Self::load_from_path(&config_path())
-    }
-
-    /// 从指定路径读取配置，失败时使用默认值。旧版默认热键仅在内存中更新，不改写配置文件。
-    pub fn load_from_path(path: &Path) -> Self {
-        let Ok(content) = fs::read_to_string(path) else {
-            return Self::default();
-        };
-        let mut cfg: Self = toml::from_str(&content).unwrap_or_default();
-        if cfg.hotkey_defaults_version == 0 {
-            // 只有完整匹配旧默认组合才能推断为自动生成的配置，避免覆盖单项自定义或造成冲突。
-            if cfg.capture_hotkey == "Ctrl+Alt+F1"
-                && cfg.scroll_hotkey == "Ctrl+Alt+F2"
-                && cfg.pin_hotkey == "Ctrl+Alt+F3"
-            {
-                let defaults = Self::default();
-                cfg.capture_hotkey = defaults.capture_hotkey;
-                cfg.scroll_hotkey = defaults.scroll_hotkey;
-                cfg.pin_hotkey = defaults.pin_hotkey;
-            }
-            cfg.hotkey_defaults_version = HOTKEY_DEFAULTS_VERSION;
-        }
-        cfg
-    }
-
-    /// Saves configuration to `config_path()`, creating parent directories if needed.
-    pub fn save(&self) -> Result<(), String> {
-        self.save_to_path(&config_path())
-    }
-
-    /// Saves configuration to an explicit path, creating parent directories if needed.
-    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create config directory: {e}"))?;
-        }
-        let serialized =
-            toml::to_string_pretty(self).map_err(|e| format!("failed to serialize config: {e}"))?;
-        fs::write(path, serialized).map_err(|e| format!("failed to write config file: {e}"))
-    }
+fn web_url(url: &str, allow_http: bool) -> bool {
+    let url = url.trim();
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    (scheme == "https" || (allow_http && scheme == "http"))
+        && !host.is_empty()
+        && !host.starts_with(':')
+        && !host.contains('@')
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// Parses a human-readable hotkey specification (e.g. `"F1"`, `"Ctrl+Shift+A"`, `"Alt+F3"`)
@@ -291,41 +343,41 @@ pub fn matches_hotkey(spec: &str, vk: u32, ctrl: bool, shift: bool, alt: bool) -
         && ((mods & MOD_ALT) != 0) == alt
 }
 
-/// Detects duplicate hotkeys within the global hotkey group and within the overlay/feature
-/// hotkey group, returning `(label_a, label_b, canonical_spec)` for each conflicting pair.
+impl AppConfig {
+    fn global_hotkeys(&self) -> [(&str, &str); 3] {
+        [
+            ("极速截图", &self.capture_hotkey),
+            ("滚动长截图", &self.scroll_hotkey),
+            ("贴图（截图优先）", &self.pin_hotkey),
+        ]
+    }
+
+    fn overlay_hotkeys(&self) -> [(&str, &str); 9] {
+        [
+            ("OCR 文字识别", &self.ocr_hotkey),
+            ("OCR 并翻译", &self.translate_hotkey),
+            ("选区转长截图", &self.overlay_scroll_hotkey),
+            ("复制像素色值", &self.copy_color_hotkey),
+            ("复制截图", &self.overlay_copy_hotkey),
+            ("保存截图", &self.overlay_save_hotkey),
+            ("选区转为贴图", &self.overlay_pin_hotkey),
+            ("标注撤销", &self.undo_hotkey),
+            ("标注重做", &self.redo_hotkey),
+        ]
+    }
+}
+
+/// 按全局和选区两组分别查重，返回冲突的两个功能名和规范化快捷键。
 pub fn find_hotkey_conflicts(cfg: &AppConfig) -> Vec<(String, String, String)> {
-    let global_group: [(&str, &str); 3] = [
-        ("极速截图", &cfg.capture_hotkey),
-        ("滚动长截图", &cfg.scroll_hotkey),
-        ("贴图（截图优先）", &cfg.pin_hotkey),
-    ];
-
-    let feature_group: [(&str, &str); 9] = [
-        ("OCR 文字识别", &cfg.ocr_hotkey),
-        ("OCR 并翻译", &cfg.translate_hotkey),
-        ("选区转长截图", &cfg.overlay_scroll_hotkey),
-        ("复制像素色值", &cfg.copy_color_hotkey),
-        ("复制截图", &cfg.overlay_copy_hotkey),
-        ("保存截图", &cfg.overlay_save_hotkey),
-        ("选区转为贴图", &cfg.overlay_pin_hotkey),
-        ("标注撤销", &cfg.undo_hotkey),
-        ("标注重做", &cfg.redo_hotkey),
-    ];
-
     let mut conflicts = Vec::new();
-    collect_group_conflicts(&global_group, &mut conflicts);
-    collect_group_conflicts(&feature_group, &mut conflicts);
+    collect_group_conflicts(&cfg.global_hotkeys(), &mut conflicts);
+    collect_group_conflicts(&cfg.overlay_hotkeys(), &mut conflicts);
     conflicts
 }
 
-fn collect_group_conflicts(
-    entries: &[(&str, &str)],
-    out: &mut Vec<(String, String, String)>,
-) {
-    let parsed: Vec<Option<(u32, u32)>> = entries
-        .iter()
-        .map(|(_, spec)| parse_hotkey(spec))
-        .collect();
+fn collect_group_conflicts(entries: &[(&str, &str)], out: &mut Vec<(String, String, String)>) {
+    let parsed: Vec<Option<(u32, u32)>> =
+        entries.iter().map(|(_, spec)| parse_hotkey(spec)).collect();
 
     for i in 0..entries.len() {
         let Some((mods_i, vk_i)) = parsed[i] else {
@@ -336,8 +388,8 @@ fn collect_group_conflicts(
                 continue;
             };
             if mods_i == mods_j && vk_i == vk_j {
-                let display = format_hotkey(mods_i, vk_i)
-                    .unwrap_or_else(|| entries[i].1.trim().to_string());
+                let display =
+                    format_hotkey(mods_i, vk_i).unwrap_or_else(|| entries[i].1.trim().to_string());
                 out.push((entries[i].0.to_string(), entries[j].0.to_string(), display));
             }
         }
@@ -347,10 +399,37 @@ fn collect_group_conflicts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn test_dir() -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let id = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("glimpt_config_{}_{id}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn distribution_template_matches_defaults() {
+        // 完整比较 TOML 结构，额外字段、未知分组、非空 Key 或缺项都应阻止打包。
+        // 失败时不打印模板内容、解析器错误或断言两侧的值。
+        let mut expected = toml_edit::DocumentMut::new();
+        assert!(schema::write(&mut expected, &AppConfig::default()).is_ok());
+        let template = file::TEMPLATE.parse::<toml::Table>().ok();
+        assert!(template.is_some() && template == expected.to_string().parse::<toml::Table>().ok());
+        assert!(schema::parse(file::TEMPLATE).is_ok_and(|document| {
+            !document.changed
+                && document.cfg == AppConfig::default()
+                && document.cfg.translate_api_key.is_empty()
+        }));
+    }
 
     #[test]
     fn default_config_values() {
         let cfg = AppConfig::default();
+        assert_eq!(cfg.theme, "system");
         assert_eq!(cfg.capture_hotkey, "F1");
         assert_eq!(cfg.scroll_hotkey, "F2");
         assert_eq!(cfg.pin_hotkey, "F3");
@@ -375,10 +454,14 @@ mod tests {
         assert_eq!(cfg.translate_target_lang, "auto");
         assert_eq!(cfg.translate_api_url, "");
         assert_eq!(cfg.translate_api_key, "");
+        assert_eq!(cfg.translate_provider, "builtin");
+        assert_eq!(cfg.translate_model, "gpt-4o-mini");
         assert_eq!(cfg.scroll_max_frames, None);
         assert_eq!(cfg.scroll_delay_ms, None);
-        let toml = toml::to_string(&cfg).unwrap();
-        assert!(!toml.contains("scroll_max_frames") && !toml.contains("scroll_delay_ms"));
+        assert!(
+            !file::TEMPLATE.contains("scroll_max_frames")
+                && !file::TEMPLATE.contains("scroll_delay_ms")
+        );
         assert!(cfg.update_repo.is_empty());
         assert_eq!(cfg.update_manifest_url, "");
         assert!(!cfg.auto_check_updates);
@@ -392,27 +475,28 @@ mod tests {
             pin_hotkey: "Shift+F3".to_string(),
             jpeg_quality: 85,
             ocr_language: "zh-Hans-CN".to_string(),
+            translate_provider: "custom".into(),
             translate_target_lang: "en".to_string(),
             translate_api_url: "https://api.example.com/v1/chat/completions".to_string(),
             translate_api_key: "secret-key".to_string(),
-            scroll_max_frames: Some(45),
-            scroll_delay_ms: Some(320),
             update_repo: "owner/glimpt".to_string(),
             update_manifest_url: "https://example.com/glimpt/latest.json".to_string(),
             auto_check_updates: true,
             ..Default::default()
         };
 
-        let dir = std::env::temp_dir().join(format!("glimpt_config_test_{}", std::process::id()));
+        let dir = test_dir();
         let path = dir.join("config.toml");
-        cfg.save_to_path(&path).expect("save config");
+        let mut file = ConfigFile::open(&path).unwrap();
+        assert!(fs::read_to_string(&path).unwrap() == file::TEMPLATE);
+        file.save(&cfg).expect("save config");
 
-        let loaded = AppConfig::load_from_path(&path);
+        let loaded = ConfigFile::open(&path).unwrap().cfg;
         assert_eq!(loaded, cfg);
 
         // 缺项只补默认值，保留已指定的热键，也不能因此开启自动更新。
         fs::write(&path, "capture_hotkey = \"F4\"\npin_hotkey = \"F5\"\n").expect("write partial");
-        let partial = AppConfig::load_from_path(&path);
+        let partial = ConfigFile::open(&path).unwrap().cfg;
         assert_eq!(partial.capture_hotkey, "F4");
         assert_eq!(partial.scroll_hotkey, "F2");
         assert_eq!(partial.pin_hotkey, "F5");
@@ -442,30 +526,229 @@ mod tests {
 
     #[test]
     fn only_unversioned_factory_hotkeys_are_upgraded() {
-        let path = std::env::temp_dir().join(format!("glimpt_hotkeys_{}.toml", std::process::id()));
+        let dir = test_dir();
+        let path = dir.join("config.toml");
         let legacy = r#"capture_hotkey = "Ctrl+Alt+F1"
 scroll_hotkey = "Ctrl+Alt+F2"
 pin_hotkey = "Ctrl+Alt+F3"
 jpeg_quality = 83
 "#;
         fs::write(&path, legacy).unwrap();
-        let upgraded = AppConfig::load_from_path(&path);
+        let upgraded = ConfigFile::open(&path).unwrap().cfg;
         assert_eq!(upgraded.capture_hotkey, "F1");
         assert_eq!(upgraded.scroll_hotkey, "F2");
         assert_eq!(upgraded.pin_hotkey, "F3");
         assert_eq!(upgraded.jpeg_quality, 83);
-        assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("config_version = 2"));
 
         fs::write(&path, legacy.replace("Ctrl+Alt+F1", "F4")).unwrap();
-        let mut custom = AppConfig::load_from_path(&path);
+        let mut file = ConfigFile::open(&path).unwrap();
+        let mut custom = file.cfg.clone();
         assert_eq!(custom.capture_hotkey, "F4");
         assert_eq!(custom.scroll_hotkey, "Ctrl+Alt+F2");
         assert_eq!(custom.pin_hotkey, "Ctrl+Alt+F3");
 
         custom.capture_hotkey = "Ctrl+Alt+F1".to_string();
-        custom.save_to_path(&path).unwrap();
-        assert_eq!(AppConfig::load_from_path(&path), custom);
+        file.save(&custom).unwrap();
+        assert_eq!(ConfigFile::open(&path).unwrap().cfg, custom);
+        fs::write(&path, format!("hotkey_defaults_version = 1\n{legacy}")).unwrap();
+        assert_eq!(ConfigFile::open(&path).unwrap().cfg, custom);
         fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn migration_preserves_unknown_fields_comments_and_original() {
+        let dir = test_dir();
+        let source = dir.join("old.toml");
+        let destination = dir.join("config.toml");
+        let original = r#"# 用户手写的注释
+capture_hotkey = "F6" # 个人快捷键
+default_save_format = "JPG"
+translate_api_key = "synthetic-key"
+translate_api_url = "https://example.org/v1/chat/completions"
+scroll_delay_ms = 320
+scroll_max_frames = 45
+other = 123
+[plugin]
+mode = "quiet"
+[annotation]
+unknown = 321
+stroke_width = 4 # 个人线宽
+"#;
+        fs::write(&source, original).unwrap();
+        // 开发阶段允许预先初始化干净模板；存在个人修改时不得覆盖。
+        fs::write(&destination, file::TEMPLATE).unwrap();
+        ConfigFile::migrate(&source, &destination).unwrap();
+        let mut file = ConfigFile::open(&destination).unwrap();
+        assert_eq!(file.cfg.capture_hotkey, "F6");
+        assert_eq!(file.cfg.default_save_format, "jpeg");
+        assert_eq!(file.cfg.translate_provider, "custom");
+        assert!(file.cfg.translate_api_key == "synthetic-key");
+        assert_eq!(file.cfg.scroll_delay_ms, Some(320));
+        assert_eq!(file.cfg.scroll_max_frames, Some(45));
+        assert_eq!(file.cfg.default_stroke_width, 4.0);
+        let mut edited = file.cfg.clone();
+        edited.default_stroke_width = 5.0;
+        edited.capture_hotkey = "F7".into();
+        file.save(&edited).unwrap();
+        let updated = fs::read_to_string(&destination).unwrap();
+        for token in [
+            "# 用户手写的注释",
+            "# 个人快捷键",
+            "# 个人线宽",
+            "other = 123",
+            "[plugin]",
+            "mode = \"quiet\"",
+            "unknown = 321",
+        ] {
+            assert!(updated.contains(token), "缺少已知测试标记：{token}");
+        }
+        assert!(!updated.contains("capture_hotkey"));
+        assert_eq!(ConfigFile::open(&destination).unwrap().cfg, edited);
+        assert!(ConfigFile::migrate(&source, &destination).is_err());
+        assert!(fs::read_to_string(&destination).unwrap() == updated);
+        assert!(fs::read_to_string(&source).unwrap() == original);
+        fs::remove_file(source).unwrap();
+        fs::remove_file(destination).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_target_language_aliases_are_migrated_once() {
+        for (alias, canonical) in [
+            ("", "auto"),
+            ("AUTO", "auto"),
+            ("zh", "zh-CN"),
+            ("zh-Hans-CN", "zh-CN"),
+            ("en-US", "en"),
+            (" English ", "en"),
+            ("ja-JP", "ja"),
+            ("jp", "ja"),
+            ("ko-KR", "ko"),
+            ("Korean", "ko"),
+        ] {
+            let legacy = format!("translate_target_lang = '{alias}' # 原目标语言\n");
+            let parsed = schema::parse(&legacy).unwrap();
+            assert_eq!(parsed.cfg.translate_target_lang, canonical);
+            let upgraded = parsed.doc.to_string();
+            assert!(upgraded.contains("# 原目标语言"));
+            let reloaded = schema::parse(&upgraded).unwrap();
+            assert_eq!(reloaded.cfg.translate_target_lang, canonical);
+            assert!(!reloaded.changed);
+        }
+        assert!(schema::parse("translate_target_lang = 'bad-language'").is_err());
+    }
+
+    #[test]
+    fn v2_rejects_legacy_root_keys_without_rewriting_or_exposing_values() {
+        let dir = test_dir();
+        let path = dir.join("config.toml");
+        for (flat, value, grouped) in [
+            (
+                "translate_api_url",
+                "https://example.org/synthetic-key",
+                "translation.api_url",
+            ),
+            ("translate_api_key", "synthetic-key", "translation.api_key"),
+            ("translate_provider", "custom", "translation.provider"),
+            ("capture_hotkey", "F4", "hotkeys.global.capture"),
+        ] {
+            for section in ["", "[translation]\nprovider = 'builtin'\napi_key = ''\n"] {
+                let content = format!("config_version = 2\n{flat} = '{value}'\n{section}");
+                fs::write(&path, &content).unwrap();
+                assert!(ConfigFile::open(&path).is_err_and(|error| {
+                    error.contains(flat)
+                        && error.contains(grouped)
+                        && !error.contains("synthetic-key")
+                }));
+                assert!(fs::read_to_string(&path).unwrap() == content);
+            }
+        }
+        // 同名扩展键不在根表，仍由扩展自己管理。
+        let extension = "config_version = 2\n[plugin]\ntranslate_api_url = 'custom'\n";
+        let parsed = schema::parse(extension).unwrap();
+        assert_eq!(
+            parsed.doc["plugin"]["translate_api_url"].as_str(),
+            Some("custom")
+        );
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_or_incompatible_file_is_not_replaced_or_logged() {
+        let dir = test_dir();
+        let path = dir.join("config.toml");
+        for content in [
+            "translate_api_key = 'synthetic-key",
+            "translate_api_key = ['synthetic-key']",
+            "config_version = 99",
+            "config_version = '2'",
+            "general = false",
+            "jpeg_quality = -5",
+            "jpeg_quality = 101",
+            "default_stroke_width = nan",
+            "default_color = '中文'",
+            "capture_hotkey = 'F4'\n[hotkeys.global]\ncapture = 'F5'",
+            "[translation]\nprovider = 'custom'\napi_url = 'synthetic-key'",
+        ] {
+            fs::write(&path, content).unwrap();
+            let result = ConfigFile::open(&path);
+            assert!(result.is_err_and(|err| !err.contains("synthetic-key")));
+            assert!(fs::read_to_string(&path).unwrap() == content);
+            assert!(ConfigFile::migrate(&path, &dir.join("new.toml")).is_err());
+        }
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn save_rejects_concurrent_edit_deletion_and_readonly_target() {
+        let dir = test_dir();
+        let path = dir.join("config.toml");
+        let mut file = ConfigFile::open(&path).unwrap();
+        let mut draft = file.cfg.clone();
+        draft.theme = "dark".into();
+
+        let original = fs::metadata(&path).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&path, readonly).unwrap();
+        assert!(file.save(&draft).is_err());
+        assert!(fs::read_to_string(&path).unwrap() == file::TEMPLATE);
+        fs::set_permissions(&path, original).unwrap();
+
+        let external = format!("{}\n# 外部编辑\n", file::TEMPLATE);
+        fs::write(&path, &external).unwrap();
+        assert!(file.save(&draft).is_err());
+        assert!(fs::read_to_string(&path).unwrap() == external);
+        fs::remove_file(&path).unwrap();
+        assert!(file.save(&draft).is_err());
+        assert!(!path.exists());
+        assert_eq!(file.cfg, AppConfig::default());
+        fs::remove_dir(dir).unwrap();
+    }
+
+    // 仅限确认旧应用已退出后由维护者显式执行。默认测试、便携版及程序运行均不探测旧目录。
+    #[cfg(not(feature = "portable"))]
+    #[test]
+    #[ignore = "必须显式指定旧配置路径，执行一次性开发迁移"]
+    fn migrate_local_config_once() -> Result<(), String> {
+        let source = std::env::var_os("GLIMPT_MIGRATE_SOURCE")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or("请用 GLIMPT_MIGRATE_SOURCE 指定原配置的绝对路径。")?;
+        let destination = config_path();
+        // 运行测试时也争用与旧程序相同的互斥量，避免编译期间旧程序重新启动。
+        let _guard = crate::SingleInstanceGuard::acquire().ok_or("请先退出 Glimpt。")?;
+        let metadata = fs::symlink_metadata(&source).map_err(|e| format!("无法检查原配置：{e}"))?;
+        if metadata.is_symlink() || !metadata.is_file() {
+            return Err("原配置必须为普通文件，拒绝使用符号链接。".into());
+        }
+        ConfigFile::migrate(&source, &destination)
     }
 
     #[test]
@@ -493,14 +776,20 @@ jpeg_quality = 83
     }
 
     #[test]
-    fn config_path_ends_with_glimpt_config_toml() {
+    fn config_path_ignores_working_directory() {
         let path = config_path();
-        assert_eq!(path.file_name().and_then(|s| s.to_str()), Some("config.toml"));
+        assert!(path.is_absolute());
+        #[cfg(feature = "portable")]
         assert_eq!(
-            path.parent()
-                .and_then(|p| p.file_name())
-                .and_then(|s| s.to_str()),
-            Some("Glimpt")
+            path,
+            std::env::current_exe()
+                .unwrap()
+                .with_file_name("config.toml")
+        );
+        #[cfg(not(feature = "portable"))]
+        assert_eq!(
+            path,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.toml")
         );
     }
 
@@ -515,7 +804,11 @@ jpeg_quality = 83
             (MOD_CONTROL, b'C' as u32, "Ctrl+C"),
             (MOD_CONTROL | MOD_SHIFT, b'A' as u32, "Ctrl+Shift+A"),
             (MOD_ALT, b'Q' as u32, "Alt+Q"),
-            (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN, 0x2C, "Ctrl+Alt+Shift+Win+PrintScreen"),
+            (
+                MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN,
+                0x2C,
+                "Ctrl+Alt+Shift+Win+PrintScreen",
+            ),
             (0, 0x20, "Space"),
             (0, 0x09, "Tab"),
             (0, 0x0D, "Enter"),
@@ -540,7 +833,9 @@ jpeg_quality = 83
         }
 
         // Bare modifiers and standalone Escape must be rejected.
-        for &vk in &[0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5] {
+        for &vk in &[
+            0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
+        ] {
             assert_eq!(format_hotkey(0, vk), None);
             assert_eq!(format_hotkey(MOD_CONTROL, vk), None);
         }
@@ -561,9 +856,21 @@ jpeg_quality = 83
         assert!(!matches_hotkey("Ctrl+C", b'C' as u32, true, true, false));
         assert!(!matches_hotkey("Ctrl+C", b'S' as u32, true, false, false));
 
-        assert!(matches_hotkey("ctrl + shift + alt + F5", 0x74, true, true, true));
+        assert!(matches_hotkey(
+            "ctrl + shift + alt + F5",
+            0x74,
+            true,
+            true,
+            true
+        ));
         assert!(!matches_hotkey("Win+C", b'C' as u32, false, false, false));
-        assert!(!matches_hotkey("InvalidKey", b'C' as u32, false, false, false));
+        assert!(!matches_hotkey(
+            "InvalidKey",
+            b'C' as u32,
+            false,
+            false,
+            false
+        ));
     }
 
     #[test]

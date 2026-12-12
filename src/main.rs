@@ -18,7 +18,7 @@ pub mod ui;
 pub mod updater;
 pub mod win_detect;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -38,31 +38,29 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, IsWindow, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SetWindowLongPtrW, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, IDYES, MB_ICONERROR,
     MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_YESNO, MESSAGEBOX_RESULT,
-    MESSAGEBOX_STYLE, MSG, SW_SHOWNORMAL, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    MESSAGEBOX_STYLE, MSG, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::capture_output::CaptureOutput;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ConfigFile};
 use crate::overlay::OverlayAction;
 use crate::pin::PinManager;
 use crate::platform::tray::{
-    TrayIcon, HOTKEY_ID_CAPTURE, HOTKEY_ID_PIN, HOTKEY_ID_SCROLL, IDM_AUTOSTART, IDM_CAPTURE,
-    IDM_CHECK_UPDATE, IDM_CLOSE_ALL_PINS, IDM_DISABLE_CLICKTHROUGH, IDM_EXIT, IDM_HOTKEY_SETTINGS,
-    IDM_OPEN_CONFIG, IDM_PIN, IDM_PIN_CLIPBOARD, IDM_RELOAD_CONFIG, IDM_SCROLL_CAPTURE,
-    WM_TRAY_ICON,
+    TrayIcon, HOTKEY_ID_CAPTURE, HOTKEY_ID_PIN, HOTKEY_ID_SCROLL, IDM_CAPTURE, IDM_CHECK_UPDATE,
+    IDM_CLOSE_ALL_PINS, IDM_DISABLE_CLICKTHROUGH, IDM_EXIT, IDM_PIN, IDM_PIN_CLIPBOARD,
+    IDM_SCROLL_CAPTURE, IDM_SETTINGS, WM_TRAY_ICON,
 };
 use crate::platform::{clipboard, tray};
 use crate::types::CapturedImage;
-use crate::ui::hotkey_window::WM_HOTKEYS_UPDATED;
 use crate::ui::result_window::WM_PIN_TEXT_REQUEST;
+use crate::ui::settings;
 use crate::updater::{UpdateCheckOutcome, UpdateInfo};
 use crate::win_detect::WindowDetector;
 
@@ -141,11 +139,13 @@ impl Drop for SingleInstanceGuard {
 #[derive(Default)]
 struct ControllerState {
     config: AppConfig,
+    file: Option<ConfigFile>,
     tray: Option<TrayIcon>,
     pin_manager: PinManager,
     in_capture: bool,
     last_capture: Option<PinImage>,
     update_in_progress: bool,
+    applying_update: bool,
     shutting_down: Arc<AtomicBool>,
     taskbar_created_msg: u32,
 }
@@ -376,7 +376,7 @@ fn spawn_silent_startup_update_check(hwnd: HWND, cfg: AppConfig, shutting_down: 
 }
 
 fn trigger_check_for_updates(hwnd: HWND, cell: &RefCell<ControllerState>) {
-    let (mut cfg, shutting_down) = {
+    let (cfg, shutting_down) = {
         let Ok(mut state) = cell.try_borrow_mut() else {
             return;
         };
@@ -389,15 +389,7 @@ fn trigger_check_for_updates(hwnd: HWND, cell: &RefCell<ControllerState>) {
         (state.config.clone(), Arc::clone(&state.shutting_down))
     };
 
-    // Pick up update source edits saved to config.toml without forcing an extra reload click.
-    if let Ok(content) = std::fs::read_to_string(config::config_path()) {
-        if let Ok(disk_cfg) = toml::from_str::<AppConfig>(&content) {
-            cfg.update_repo = disk_cfg.update_repo;
-            cfg.update_manifest_url = disk_cfg.update_manifest_url;
-            cfg.auto_check_updates = disk_cfg.auto_check_updates;
-        }
-    }
-
+    // 更新源与其他设置一样，只有保存或显式重新加载后才能生效。
     let hwnd_raw = hwnd.0 as usize;
     thread::spawn(move || {
         let result = updater::check_for_updates(&cfg);
@@ -423,9 +415,10 @@ fn trigger_check_for_updates(hwnd: HWND, cell: &RefCell<ControllerState>) {
 
 fn start_update_download_and_apply(hwnd: HWND, info: UpdateInfo) {
     let Some(shutting_down) = with_controller_state(hwnd, |cell| {
-        cell.try_borrow()
-            .ok()
-            .map(|state| Arc::clone(&state.shutting_down))
+        cell.try_borrow_mut().ok().map(|mut state| {
+            state.applying_update = true;
+            Arc::clone(&state.shutting_down)
+        })
     })
     .flatten() else {
         return;
@@ -461,6 +454,9 @@ fn set_update_in_progress(hwnd: HWND, in_progress: bool) {
     let _ = with_controller_state(hwnd, |cell| {
         if let Ok(mut state) = cell.try_borrow_mut() {
             state.update_in_progress = in_progress;
+            if !in_progress {
+                state.applying_update = false;
+            }
         }
     });
 }
@@ -498,20 +494,18 @@ fn handle_update_check_done(hwnd: HWND) {
             continue;
         }
 
-        // No RefCell borrow is held across any MessageBoxW or open_config_file call.
+        // 对话框会分派嵌套消息，不能跨窗口调用持有控制器借用。
         match completion.result {
             Ok(UpdateCheckOutcome::NotConfigured) => {
                 let resp = show_message_box(
                     hwnd,
                     "Glimpt — 检查更新",
-                    "尚未配置自动更新源。\n\n请在配置文件中设置可信的 update_repo（例如 \"ilamorevia/glimpt\"）或 update_manifest_url。\n\n是否立即打开配置文件？",
+                    "尚未配置更新源。请手动编辑 config.toml 的 [update]，配置可信来源后在设置中心重新加载。\n\n是否打开设置中心？",
                     MB_YESNO | MB_ICONINFORMATION,
                 );
                 set_update_in_progress(hwnd, false);
                 if resp == IDYES {
-                    let _ = with_controller_state(hwnd, |cell| {
-                        open_config_file(hwnd, cell);
-                    });
+                    show_settings(hwnd, false);
                 }
             }
             Ok(UpdateCheckOutcome::UpToDate { current }) => {
@@ -531,8 +525,8 @@ fn handle_update_check_done(hwnd: HWND) {
                     &prompt,
                     MB_YESNO | MB_ICONINFORMATION,
                 );
-                if resp == IDYES {
-                    // Keep update_in_progress = true while downloading & applying the update.
+                // 更新会启动新进程并销毁旧窗口，下载前先让用户决定如何处理未保存的草稿。
+                if resp == IDYES && settings::request_close() {
                     start_update_download_and_apply(hwnd, info);
                 } else {
                     set_update_in_progress(hwnd, false);
@@ -710,7 +704,9 @@ fn trigger_capture(hwnd: HWND, mode: CaptureMode) {
     };
 
     // 选区、滚动和另存为都会处理嵌套消息，保持截图标记但不跨消息循环借用控制器。
+    let hidden = settings::hide_for_capture();
     let delivered = run_capture(hwnd, mode, &cfg);
+    settings::restore_after_capture(hidden);
 
     with_controller_state(hwnd, |cell| {
         if let Ok(mut state) = cell.try_borrow_mut() {
@@ -743,7 +739,9 @@ fn pin_at_cursor(cell: &RefCell<ControllerState>, pin: PinImage) {
                 let y = pt.y - (img.height as i32) / 2;
                 st.pin_manager.create_pin(img, x, y, &st.config)
             }
-            CaptureMode::Scrolling => st.pin_manager.create_scroll_pin(img, pt.x, pt.y, &st.config),
+            CaptureMode::Scrolling => st
+                .pin_manager
+                .create_scroll_pin(img, pt.x, pt.y, &st.config),
         };
     }
 }
@@ -760,7 +758,7 @@ fn register_hotkeys_with_feedback(hwnd: HWND, cfg: &AppConfig, success_msg: Opti
                 hwnd,
                 "Glimpt 热键冲突",
                 &format!(
-                    "部分快捷键注册失败，可能已被其他程序占用：{err_msg}\n请右键托盘打开快捷键设置或配置文件修改。"
+                    "部分快捷键注册失败，可能已被其他程序占用：{err_msg}\n请右键托盘打开「设置中心 → 快捷键」。"
                 ),
             );
         }
@@ -810,54 +808,119 @@ fn trigger_pin(cell: &RefCell<ControllerState>, source: PinSource) {
     }
 }
 
-fn toggle_autostart(hwnd: HWND) {
-    let enable = !tray::is_autostart_enabled();
-    match tray::set_autostart_enabled(enable) {
-        Ok(()) => {
-            let msg = if enable {
-                "已开启开机自动启动"
-            } else {
-                "已关闭开机自动启动"
-            };
-            tray::show_balloon_tip(hwnd, "Glimpt", msg);
-        }
-        Err(err) => {
-            tray::show_balloon_tip(hwnd, "Glimpt", &format!("设置开机自动启动失败：{err}"));
+thread_local! {
+    static CONTROLLER: Cell<HWND> = Cell::default();
+}
+
+/// 在 UI 线程取得本次操作的配置快照；工作线程或控制器已退出时返回 None。
+pub(crate) fn current_config() -> Option<AppConfig> {
+    with_controller_state(CONTROLLER.get(), |cell| {
+        cell.try_borrow().ok().map(|state| state.config.clone())
+    })
+    .flatten()
+}
+
+fn show_settings(hwnd: HWND, about: bool) {
+    let config = with_controller_state(hwnd, |cell| {
+        cell.try_borrow()
+            .ok()
+            .filter(|state| !state.in_capture && !state.applying_update)
+            .map(|state| state.config.clone())
+    })
+    .flatten();
+    if let Some(config) = config {
+        if let Err(message) = settings::show(hwnd, config, about) {
+            tray::show_balloon_tip(hwnd, "设置中心打开失败", &message);
         }
     }
 }
 
-fn reload_config_and_hotkeys(hwnd: HWND, cell: &RefCell<ControllerState>, success_msg: &str) {
-    tray::unregister_app_hotkeys(hwnd);
-    let new_cfg = AppConfig::load_or_default();
-    if let Ok(mut state) = cell.try_borrow_mut() {
-        state.config = new_cfg.clone();
+/// 设置窗口录制时只暂停本程序自己的三个全局热键。结束时恢复已保存的键位。
+fn pause_hotkeys(hwnd: HWND, paused: bool) {
+    if paused {
+        tray::unregister_app_hotkeys(hwnd);
+    } else if let Some(cfg) = current_config() {
+        register_hotkeys_with_feedback(hwnd, &cfg, None);
     }
-    register_hotkeys_with_feedback(hwnd, &new_cfg, Some(success_msg));
 }
 
-fn open_config_file(hwnd: HWND, cell: &RefCell<ControllerState>) {
-    let path = config::config_path();
-    if !path.exists() {
-        if let Ok(state) = cell.try_borrow() {
-            let _ = state.config.save();
+/// 切换全局键的注册具有副作用。即便只成功注册了部分新键，也必须整组回退。
+fn replace_hotkeys(
+    old: &AppConfig,
+    next: &AppConfig,
+    mut register: impl FnMut(&AppConfig) -> Result<(), String>,
+    commit: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if old.capture_hotkey == next.capture_hotkey
+        && old.pin_hotkey == next.pin_hotkey
+        && old.scroll_hotkey == next.scroll_hotkey
+    {
+        return commit();
+    }
+    if let Err(mut error) = register(next).and_then(|_| commit()) {
+        if let Err(restore) = register(old) {
+            error.push_str(&format!("\n部分原热键未能恢复：{restore}"));
         }
+        return Err(error);
     }
-    let wide_path: Vec<u16> = path
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        ShellExecuteW(
-            hwnd,
-            w!("open"),
-            PCWSTR(wide_path.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
-    }
+    Ok(())
+}
+
+/// 在控制器线程一次发布整份已验证的配置。重载不得写回旧草稿或修改启动项。
+fn apply_settings(
+    hwnd: HWND,
+    next: &AppConfig,
+    reload: Option<ConfigFile>,
+    startup: Option<(Option<String>, bool)>,
+) -> Result<(), String> {
+    next.validate()?;
+    with_controller_state(hwnd, |cell| {
+        let mut state = cell.try_borrow_mut().map_err(|_| "程序正忙，请重试。")?;
+        if state.in_capture {
+            return Err("请在截图结束后重试。".into());
+        }
+        let old = state.config.clone();
+        settings::keys::validate(&old, next)?;
+        replace_hotkeys(
+            &old,
+            next,
+            |cfg| {
+                tray::unregister_app_hotkeys(hwnd);
+                tray::register_app_hotkeys(hwnd, cfg)
+            },
+            || {
+                if let Some(file) = reload {
+                    state.file = Some(file);
+                    return Ok(());
+                }
+                let file = state
+                    .file
+                    .as_mut()
+                    .ok_or("启动时未能载入配置，请先修复并重新加载文件。")?;
+                if let Some((previous, enable)) = &startup {
+                    if tray::startup_command()? != *previous {
+                        return Err("启动项已被其他程序更改，请重新加载。".into());
+                    }
+                    let command = enable.then(tray::current_command).transpose()?;
+                    tray::write_startup(command.as_deref())?;
+                }
+                // 配置替换是最后一个可能失败的步骤。失败时恢复完整启动命令，包括旧路径。
+                if let Err(mut err) = file.save(next) {
+                    if let Some((previous, _)) = startup {
+                        if let Err(restore) = tray::write_startup(previous.as_deref()) {
+                            err.push_str(&format!("\n恢复启动项失败：{restore}"));
+                        }
+                    }
+                    return Err(err);
+                }
+                Ok(())
+            },
+        )?;
+        state.pin_manager.apply_settings(next);
+        state.config = next.clone();
+        Ok(())
+    })
+    .ok_or("控制器已关闭。")?
 }
 
 unsafe extern "system" fn controller_wnd_proc(
@@ -943,11 +1006,7 @@ unsafe extern "system" fn controller_wnd_proc(
                         .filter(|s| s.tray.is_some())
                         .map(|s| s.config.clone());
                     if let Some(cfg) = cfg_opt {
-                        tray::show_tray_context_menu_with_config(
-                            hwnd,
-                            tray::is_autostart_enabled(),
-                            &cfg,
-                        );
+                        tray::show_tray_context_menu_with_config(hwnd, &cfg);
                     }
                 }
                 _ => {}
@@ -971,18 +1030,10 @@ unsafe extern "system" fn controller_wnd_proc(
                         state.pin_manager.close_all();
                     }
                 }
-                IDM_AUTOSTART => toggle_autostart(hwnd),
-                IDM_HOTKEY_SETTINGS => {
-                    let cfg_opt = cell.try_borrow().ok().map(|s| s.config.clone());
-                    if let Some(cfg) = cfg_opt {
-                        ui::hotkey_window::show_hotkey_settings_window(hwnd, cfg);
-                    }
-                }
-                IDM_OPEN_CONFIG => open_config_file(hwnd, cell),
-                IDM_RELOAD_CONFIG => reload_config_and_hotkeys(hwnd, cell, "配置已重新加载"),
+                IDM_SETTINGS => show_settings(hwnd, false),
                 IDM_CHECK_UPDATE => trigger_check_for_updates(hwnd, cell),
-                tray::IDM_ABOUT => ui::about_window::show_about_window(hwnd),
-                IDM_EXIT => {
+                tray::IDM_ABOUT => show_settings(hwnd, true),
+                IDM_EXIT if settings::request_close() => {
                     let _ = DestroyWindow(hwnd);
                 }
                 _ => {}
@@ -993,11 +1044,8 @@ unsafe extern "system" fn controller_wnd_proc(
             trigger_pin_ocr_text(cell);
             LRESULT(0)
         }
-        WM_HOTKEYS_UPDATED => {
-            reload_config_and_hotkeys(hwnd, cell, "快捷键已保存并生效");
-            LRESULT(0)
-        }
         WM_DESTROY => {
+            CONTROLLER.set(HWND::default());
             tray::unregister_app_hotkeys(hwnd);
             if let Ok(mut state) = cell.try_borrow_mut() {
                 state.shutting_down.store(true, Ordering::Release);
@@ -1028,10 +1076,19 @@ fn main() {
         return;
     };
 
-    let cfg = AppConfig::load_or_default();
-    if !config::config_path().exists() {
-        let _ = cfg.save();
-    }
+    // 解析失败时只使用内存默认值；未取得有效快照前不允许从设置页写回。
+    let (file, problem) = match ConfigFile::open(&config::config_path()) {
+        Ok(file) => (Some(file), None),
+        Err(message) => (None, Some(message)),
+    };
+    // 无法判断原配置是否指定私有服务时，禁用联网翻译，不能把文字发给默认公共服务。
+    let cfg = file
+        .as_ref()
+        .map(|file| file.cfg.clone())
+        .unwrap_or_else(|| AppConfig {
+            translate_provider: "unavailable".into(),
+            ..Default::default()
+        });
 
     let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let wc = WNDCLASSEXW {
@@ -1050,6 +1107,7 @@ fn main() {
 
     let state = Box::new(RefCell::new(ControllerState {
         config: cfg.clone(),
+        file,
         shutting_down: Arc::clone(&shutting_down),
         taskbar_created_msg,
         ..Default::default()
@@ -1091,7 +1149,15 @@ fn main() {
             }
         }
     }
+    CONTROLLER.set(hwnd);
     register_hotkeys_with_feedback(hwnd, &cfg, None);
+    if let Some(message) = problem {
+        tray::show_balloon_tip(
+            hwnd,
+            "配置加载失败",
+            &format!("暂用默认值，请在设置中心修复后重载。{message}"),
+        );
+    }
 
     if cfg.auto_check_updates && has_update_source(&cfg) {
         spawn_silent_startup_update_check(hwnd, cfg.clone(), shutting_down);
@@ -1099,6 +1165,9 @@ fn main() {
 
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 } {
+        if settings::handle_key(&msg) {
+            continue;
+        }
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -1111,6 +1180,43 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hotkey_failure_restores_previous_bindings_before_returning() {
+        let old = AppConfig::default();
+        let next = AppConfig {
+            capture_hotkey: "F8".into(),
+            ..old.clone()
+        };
+        for occupied in [true, false] {
+            let mut attempts = Vec::new();
+            let mut wrote = false;
+            let result = replace_hotkeys(
+                &old,
+                &next,
+                |cfg| {
+                    attempts.push(cfg.capture_hotkey.clone());
+                    if occupied && *cfg == next {
+                        Err("快捷键已占用".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+                || {
+                    wrote = true;
+                    Err("配置只读".into())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(wrote, !occupied);
+            assert_eq!(attempts, ["F8", "F1"]);
+        }
+        let other = AppConfig {
+            jpeg_quality: 88,
+            ..old.clone()
+        };
+        replace_hotkeys(&old, &other, |_| unreachable!(), || Ok(())).unwrap();
+    }
 
     fn sample_image(height: u32) -> CapturedImage {
         CapturedImage {
