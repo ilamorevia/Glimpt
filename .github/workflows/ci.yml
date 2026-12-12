@@ -8,6 +8,9 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     name: verify
@@ -24,11 +27,6 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run unit tests
-        run: cargo test
-
-      - name: Run Clippy lints
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Build release binary
-        run: cargo build --release
+      - name: Run tests, Clippy, release build and Windows metadata checks
+        shell: pwsh
+        run: ./scripts/check.ps1
