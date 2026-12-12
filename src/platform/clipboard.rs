@@ -148,18 +148,18 @@ pub fn read_image_from_clipboard() -> Result<Option<CapturedImage>, String> {
     Ok(None)
 }
 
-/// Copies UTF-8 `text` to the Windows clipboard as null-terminated UTF-16 (`CF_UNICODETEXT`).
+/// 使用有效的所有者窗口写入 `CF_UNICODETEXT`。短暂占用时由 `ClipboardGuard` 重试，
+/// 耗尽重试或写入失败则返回可直接显示的提示，不包含待复制的文本。
 pub fn copy_text_to_clipboard(owner: HWND, text: &str) -> Result<(), String> {
     let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0u16)).collect();
     let byte_len = utf16.len() * size_of::<u16>();
     let bytes = unsafe { std::slice::from_raw_parts(utf16.as_ptr() as *const u8, byte_len) };
 
-    let _guard = ClipboardGuard::open(owner)?;
+    let _guard = ClipboardGuard::open(owner).map_err(|_| "剪贴板被占用，请重试")?;
     unsafe {
-        EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
+        EmptyClipboard().map_err(|_| "无法清空剪贴板，请重试")?;
     }
-    set_clipboard_bytes(CF_UNICODETEXT, bytes)?;
-    Ok(())
+    set_clipboard_bytes(CF_UNICODETEXT, bytes).map_err(|_| "写入剪贴板失败，请重试".into())
 }
 
 /// Decodes raw `CF_UNICODETEXT` UTF-16LE bytes up to the first NUL terminator, normalizes

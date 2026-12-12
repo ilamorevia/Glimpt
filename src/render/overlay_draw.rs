@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::mem::ManuallyDrop;
 
 use windows::Foundation::Numerics::Matrix3x2;
+use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
     D2D1_FIGURE_END_OPEN, D2D_POINT_2F,
@@ -15,6 +16,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 
 use crate::annotation::{
     highlighter_width, AnnotationDoc, AnnotationItem, AnnotationKind, AnnotationTool,
@@ -166,6 +170,39 @@ pub fn toolbar_tooltip_text_with_config(action: ToolbarAction, config: &AppConfi
 /// Formats the magnifier loupe shortcut hint using the configured color-copy hotkey.
 pub fn magnifier_hint_text(config: &AppConfig) -> String {
     format!("[{}] 复制色值  [Shift] 切换格式", config.copy_color_hotkey)
+}
+
+/// 放大镜与剪贴板共用同一份纯文本格式，不带坐标、透明度或换行。
+pub(crate) fn magnifier_color_text(color: ColorRgba, show_hex: bool) -> String {
+    if show_hex {
+        color.to_hex()
+    } else {
+        color.to_rgb_string()
+    }
+}
+
+// 多屏高低错开时，虚拟桌面顶部中央可能不在任何屏幕上。按采样点所在屏幕定位提示。
+fn banner_bounds(screen: &CapturedImage, cursor: PointI, bounds: RectI) -> RectI {
+    let point = POINT {
+        x: screen.origin_x.saturating_add(cursor.x),
+        y: screen.origin_y.saturating_add(cursor.y),
+    };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return bounds;
+    }
+    let work = info.rcWork;
+    let local = RectI::new(
+        work.left - screen.origin_x,
+        work.top - screen.origin_y,
+        work.right - screen.origin_x,
+        work.bottom - screen.origin_y,
+    ).intersect(&bounds);
+    if local.is_empty() { bounds } else { local }
 }
 
 /// Computes the horizontally-centered top banner rectangle clamped to `screen_bounds`.
@@ -616,7 +653,8 @@ pub fn render_overlay(
 
         // 7. Optional top banner hint (e.g., scroll capture region selection prompt).
         if let Some(banner_text) = state.top_banner {
-            draw_top_banner(renderer, banner_text, screen_bounds);
+            let bounds = banner_bounds(state.screen, state.cursor, screen_bounds);
+            draw_top_banner(renderer, banner_text, bounds);
         }
 
         renderer
@@ -1953,11 +1991,7 @@ unsafe fn draw_magnifier(
     );
 
     // Color readout (#RRGGBB or R, G, B)
-    let color_str = if state.show_hex {
-        center_color.to_hex()
-    } else {
-        center_color.to_rgb_string()
-    };
+    let color_str = magnifier_color_text(center_color, state.show_hex);
     let color_wide = to_wide(&color_str);
     renderer.set_brush_color(ColorRgba::rgb(0x8E, 0xD1, 0xFF));
     renderer.rt.DrawText(
