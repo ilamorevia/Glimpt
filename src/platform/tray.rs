@@ -32,9 +32,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyMenu, GetCursorPos, GetSystemMetrics,
     KillTimer, LoadImageW, PostMessageW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-    TrackPopupMenu, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, WM_NULL,
+    TrackPopupMenu, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING,
+    SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_NULL,
 };
 
 use crate::config::{parse_hotkey, AppConfig};
@@ -55,13 +54,10 @@ pub const IDM_CAPTURE: u32 = 1001;
 pub const IDM_PIN_CLIPBOARD: u32 = 1002;
 pub const IDM_DISABLE_CLICKTHROUGH: u32 = 1003;
 pub const IDM_CLOSE_ALL_PINS: u32 = 1004;
-pub const IDM_OPEN_CONFIG: u32 = 1005;
 pub const IDM_EXIT: u32 = 1006;
-pub const IDM_AUTOSTART: u32 = 1007;
-pub const IDM_RELOAD_CONFIG: u32 = 1008;
 pub const IDM_SCROLL_CAPTURE: u32 = 1009;
 pub const IDM_CHECK_UPDATE: u32 = 1010;
-pub const IDM_HOTKEY_SETTINGS: u32 = 1011;
+pub const IDM_SETTINGS: u32 = 1011;
 pub const IDM_ABOUT: u32 = 1012;
 pub const IDM_PIN: u32 = 1013;
 
@@ -70,7 +66,7 @@ const SHUTTER_DURATION_MS: u32 = 400;
 const SHUTTER_FRAME_MS: u32 = 50;
 const SHUTTER_LAST_FRAME: u32 = SHUTTER_DURATION_MS / SHUTTER_FRAME_MS;
 const TRAY_ICON_UID: u32 = 1;
-const EMBEDDED_APP_ICON_ID: usize = 1;
+pub(crate) const EMBEDDED_APP_ICON_ID: usize = 1;
 const RUN_REG_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_REG_VALUE_NAME: PCWSTR = w!("Glimpt");
 
@@ -240,9 +236,8 @@ fn load_embedded_tray_icon(size: i32) -> Result<Owned<HICON>, String> {
     }
 }
 
-/// Displays the Chinese tray context menu at the current cursor position with an explicit
-/// autostart check state and dynamic hotkey labels from `config`.
-pub fn show_tray_context_menu_with_config(hwnd: HWND, autostart_checked: bool, config: &AppConfig) {
+/// 按已生效的热键生成托盘菜单，未保存的设置不改变菜单标签。
+pub fn show_tray_context_menu_with_config(hwnd: HWND, config: &AppConfig) {
     let capture_label = to_wide_null(&format!("截图 ({})", config.capture_hotkey));
     let scroll_label = to_wide_null(&format!("滚动长截图 ({})", config.scroll_hotkey));
     let pin_label = to_wide_null(&format!("贴图（截图优先） ({})", config.pin_hotkey));
@@ -292,37 +287,7 @@ pub fn show_tray_context_menu_with_config(hwnd: HWND, autostart_checked: bool, c
             w!("关闭全部贴图"),
         );
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        let autostart_flags = MF_STRING
-            | if autostart_checked {
-                MF_CHECKED
-            } else {
-                MF_UNCHECKED
-            };
-        let _ = AppendMenuW(
-            hmenu,
-            autostart_flags,
-            IDM_AUTOSTART as usize,
-            w!("开机自动启动"),
-        );
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING,
-            IDM_HOTKEY_SETTINGS as usize,
-            w!("快捷键设置..."),
-        );
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING,
-            IDM_OPEN_CONFIG as usize,
-            w!("打开配置文件"),
-        );
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING,
-            IDM_RELOAD_CONFIG as usize,
-            w!("重新加载配置"),
-        );
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(hmenu, MF_STRING, IDM_SETTINGS as usize, w!("设置中心…"));
         let _ = AppendMenuW(
             hmenu,
             MF_STRING,
@@ -353,37 +318,29 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Displays the Chinese tray context menu at the current cursor position with an explicit
-/// autostart check state, using default hotkey labels.
-pub fn show_tray_context_menu_with_state(hwnd: HWND, autostart_checked: bool) {
-    show_tray_context_menu_with_config(hwnd, autostart_checked, &AppConfig::default());
-}
-
 /// Formats the tray menu label for checking application updates using the package version.
 fn check_update_menu_label() -> String {
     format!("检查更新 (v{})", env!("CARGO_PKG_VERSION"))
 }
 
-/// Displays the Chinese tray context menu at the current cursor position, querying the
-/// current Windows autostart registry state automatically.
+/// 使用默认快捷键显示托盘菜单。
 pub fn show_tray_context_menu(hwnd: HWND) {
-    show_tray_context_menu_with_state(hwnd, is_autostart_enabled());
+    show_tray_context_menu_with_config(hwnd, &AppConfig::default());
 }
 
-/// Returns `true` if `Glimpt` is registered under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
-pub fn is_autostart_enabled() -> bool {
+/// 读取当前用户的 Glimpt 启动命令。保留完整原值，便于配置写入失败时恢复旧路径。
+pub(crate) fn startup_command() -> Result<Option<String>, String> {
     unsafe {
         let mut hkey = HKEY::default();
-        if RegOpenKeyExW(
+        let open = RegOpenKeyExW(
             HKEY_CURRENT_USER,
             RUN_REG_SUBKEY,
             0,
             KEY_QUERY_VALUE,
             &mut hkey,
-        )
-        .is_err()
-        {
-            return false;
+        );
+        if open.is_err() {
+            return Err("无法读取当前用户的启动项".into());
         }
         let _guard = RegKeyGuard(hkey);
 
@@ -397,13 +354,40 @@ pub fn is_autostart_enabled() -> bool {
             None,
             Some(&mut cb_data),
         );
-        status.is_ok() && reg_type == REG_SZ && cb_data > size_of::<u16>() as u32
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if status.is_err() || reg_type != REG_SZ || cb_data > 65536 || !cb_data.is_multiple_of(2) {
+            return Err("无法读取 Glimpt 启动项".into());
+        }
+        let mut data = vec![0u16; cb_data as usize / 2];
+        if RegQueryValueExW(
+            hkey,
+            RUN_REG_VALUE_NAME,
+            None,
+            Some(&mut reg_type),
+            Some(data.as_mut_ptr().cast()),
+            Some(&mut cb_data),
+        )
+        .is_err()
+            || reg_type != REG_SZ
+        {
+            return Err("无法读取 Glimpt 启动项".into());
+        }
+        let command = String::from_utf16(&data).map_err(|_| "启动项不是有效的 UTF-16")?;
+        Ok(Some(command.trim_end_matches('\0').to_owned()))
     }
 }
 
-/// Enables or disables Windows login autostart for the current executable in
-/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
-pub fn set_autostart_enabled(enable: bool) -> Result<(), String> {
+/// 生成带引号的当前 EXE 路径，启动目录不影响便携配置的定位。
+pub(crate) fn current_command() -> Result<String, String> {
+    std::env::current_exe()
+        .map(|path| format!("\"{}\"", path.display()))
+        .map_err(|_| "无法定位 Glimpt.exe".into())
+}
+
+/// 仅修改 HKCU Run 下的 Glimpt 值；None 移除启动项，失败不影响其他程序。
+pub(crate) fn write_startup(command: Option<&str>) -> Result<(), String> {
     unsafe {
         let mut hkey = HKEY::default();
         let open_err = RegOpenKeyExW(
@@ -414,14 +398,11 @@ pub fn set_autostart_enabled(enable: bool) -> Result<(), String> {
             &mut hkey,
         );
         if open_err.is_err() {
-            return Err(format!("failed to open Run registry key: {open_err:?}"));
+            return Err(format!("无法打开启动项：{open_err:?}"));
         }
         let _guard = RegKeyGuard(hkey);
 
-        if enable {
-            let exe_path = std::env::current_exe()
-                .map_err(|e| format!("failed to resolve current executable path: {e}"))?;
-            let command = format!("\"{}\"", exe_path.display());
+        if let Some(command) = command {
             let utf16: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
             let byte_slice = std::slice::from_raw_parts(
                 utf16.as_ptr() as *const u8,
@@ -429,16 +410,12 @@ pub fn set_autostart_enabled(enable: bool) -> Result<(), String> {
             );
             let set_err = RegSetValueExW(hkey, RUN_REG_VALUE_NAME, 0, REG_SZ, Some(byte_slice));
             if set_err.is_err() {
-                return Err(format!(
-                    "failed to write autostart registry value: {set_err:?}"
-                ));
+                return Err(format!("写入启动项失败：{set_err:?}"));
             }
         } else {
             let del_err = RegDeleteValueW(hkey, RUN_REG_VALUE_NAME);
             if del_err.is_err() && del_err != ERROR_FILE_NOT_FOUND {
-                return Err(format!(
-                    "failed to delete autostart registry value: {del_err:?}"
-                ));
+                return Err(format!("移除启动项失败：{del_err:?}"));
             }
         }
     }

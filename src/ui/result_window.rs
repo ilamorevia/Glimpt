@@ -193,11 +193,7 @@ pub(crate) fn from_crlf(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// Picks the next target language when the user clicks "翻译 / 切换中英".
-///
-/// - If the OCR text was edited since the last translation, auto-detects fresh from `source_text`.
-/// - If the previous translation of the same text failed, retries the same target language.
-/// - Otherwise toggles cleanly between `"zh-CN"` and `"en"`.
+/// 新文本使用配置指定的目标语言；原文不变时，失败重试原方向，成功则切换中英。
 pub(crate) fn next_toggle_target(
     last_target: Option<&str>,
     last_source: Option<&str>,
@@ -237,9 +233,40 @@ pub(crate) fn select_pin_text(ocr_text: &str, trans_text: &str, has_trans_error:
     None
 }
 
+// 结果窗口只记录上次请求所需的切换状态，不长期缓存旧服务地址和 API Key。
+#[derive(Default)]
+struct TranslationHistory {
+    configured_target: String,
+    last_target: Option<&'static str>,
+    last_source: Option<String>,
+    failed: bool,
+}
+
+impl TranslationHistory {
+    fn begin(&mut self, source: &str, configured_target: &str) -> &'static str {
+        // 设置中心改变目标语言后，第一次点击应使用新目标，即使原文没变或上次失败。
+        let target = if self.configured_target != configured_target {
+            self.configured_target = configured_target.to_string();
+            translate::detect_target_lang(source, configured_target)
+        } else {
+            next_toggle_target(
+                self.last_target,
+                self.last_source.as_deref(),
+                self.failed,
+                source,
+                configured_target,
+            )
+        };
+        self.last_target = Some(target);
+        self.last_source = Some(source.trim().to_string());
+        self.failed = false;
+        target
+    }
+}
+
 struct ResultWindowState {
     owner_hwnd: HWND,
-    config: AppConfig,
+    history: TranslationHistory,
     ocr_label: HWND,
     ocr_edit: HWND,
     trans_label: HWND,
@@ -250,9 +277,6 @@ struct ResultWindowState {
     bg_brush: HBRUSH,
     edit_brush: HBRUSH,
     latest_request_id: Arc<AtomicU64>,
-    last_target_lang: Option<String>,
-    last_translated_source: Option<String>,
-    last_translation_failed: bool,
     cancelled: Arc<AtomicBool>,
     pending_result: PendingTranslation,
 }
@@ -407,7 +431,7 @@ fn target_display_name(target_lang: &str) -> &'static str {
     }
 }
 
-fn start_translation(hwnd: HWND, cell: &RefCell<ResultWindowState>, target_lang: &str) {
+fn start_translation(hwnd: HWND, cell: &RefCell<ResultWindowState>, config: AppConfig) {
     let Ok((ocr_edit, trans_label, trans_edit)) = cell
         .try_borrow()
         .map(|st| (st.ocr_edit, st.trans_label, st.trans_edit))
@@ -421,25 +445,23 @@ fn start_translation(hwnd: HWND, cell: &RefCell<ResultWindowState>, target_lang:
         if let Ok(mut st) = cell.try_borrow_mut() {
             // Invalidate any in-flight background translation so it cannot overwrite the empty notice.
             st.latest_request_id.fetch_add(1, Ordering::AcqRel);
-            st.last_translated_source = None;
-            st.last_translation_failed = true;
+            st.history.last_source = None;
+            st.history.failed = true;
         }
         set_window_text_utf8(trans_label, "翻译结果（原文为空）");
         set_window_text_utf8(trans_edit, "");
         return;
     }
 
-    let (req_id, cfg, cancelled, pending, latest_req) = {
+    let (req_id, target_lang, cancelled, pending, latest_req) = {
         let Ok(mut st) = cell.try_borrow_mut() else {
             return;
         };
         let req_id = st.latest_request_id.fetch_add(1, Ordering::AcqRel) + 1;
-        st.last_target_lang = Some(target_lang.to_string());
-        st.last_translated_source = Some(source_trimmed.to_string());
-        st.last_translation_failed = false;
+        let target = st.history.begin(source_trimmed, &config.translate_target_lang);
         (
             req_id,
-            st.config.clone(),
+            target,
             Arc::clone(&st.cancelled),
             Arc::clone(&st.pending_result),
             Arc::clone(&st.latest_request_id),
@@ -454,11 +476,11 @@ fn start_translation(hwnd: HWND, cell: &RefCell<ResultWindowState>, target_lang:
     );
     set_window_text_utf8(trans_edit, TRANSLATING_PLACEHOLDER);
 
-    let target = target_lang.to_string();
     let hwnd_raw = hwnd.0 as usize;
 
+    // 工作线程拥有本次请求的独立配置快照，后续保存设置不会改变正在处理的请求。
     thread::spawn(move || {
-        let result = translate::translate_text(&source_text, &cfg, Some(&target));
+        let result = translate::translate_text(&source_text, &config, Some(target_lang));
         if !store_translation_if_latest(&pending, &latest_req, &cancelled, req_id, result) {
             return;
         }
@@ -599,10 +621,8 @@ fn centered_window_origin(win_w: i32, win_h: i32) -> (i32, i32) {
     (pt.x - win_w / 2, pt.y - win_h / 2)
 }
 
-/// Opens a modeless native Win32 OCR & Translation popup window centered on the active monitor.
-///
-/// When `auto_translate` is `true`, translation begins automatically on a background thread and
-/// updates the translation pane safely once complete.
+/// 在当前显示器打开非模态 OCR 结果窗口。`auto_translate` 开启时首次翻译使用本次 OCR
+/// 的配置快照，用户后续点击翻译时重新获取已保存的配置。请求在后台执行。
 pub fn show_ocr_result_window(
     owner_hwnd: HWND,
     ocr_text: String,
@@ -788,7 +808,7 @@ pub fn show_ocr_result_window(
     // Attach heap state only after CreateWindowExW has succeeded so WM_NCDESTROY is the sole owner.
     let state = Box::new(RefCell::new(ResultWindowState {
         owner_hwnd,
-        config: config.clone(),
+        history: TranslationHistory::default(),
         ocr_label,
         ocr_edit,
         trans_label,
@@ -799,9 +819,6 @@ pub fn show_ocr_result_window(
         bg_brush,
         edit_brush,
         latest_request_id: Arc::new(AtomicU64::new(0)),
-        last_target_lang: None,
-        last_translated_source: None,
-        last_translation_failed: false,
         cancelled: Arc::new(AtomicBool::new(false)),
         pending_result: Arc::new(Mutex::new(None)),
     }));
@@ -820,9 +837,8 @@ pub fn show_ocr_result_window(
     layout_controls(hwnd, children);
 
     if auto_translate && !ocr_text.trim().is_empty() {
-        let target = translate::detect_target_lang(&ocr_text, &config.translate_target_lang);
         let cell = unsafe { &*state_ptr };
-        start_translation(hwnd, cell, target);
+        start_translation(hwnd, cell, config);
     }
 
     unsafe {
@@ -946,32 +962,11 @@ unsafe extern "system" fn result_wnd_proc(
                     LRESULT(0)
                 }
                 IDC_BTN_TRANSLATE => {
-                    let info = cell.try_borrow().ok().map(|st| {
-                        (
-                            st.ocr_edit,
-                            st.last_target_lang.clone(),
-                            st.last_translated_source.clone(),
-                            st.last_translation_failed,
-                            st.config.translate_target_lang.clone(),
-                        )
-                    });
-                    if let Some((
-                        ocr_edit,
-                        last_target,
-                        last_source,
-                        last_failed,
-                        configured_target,
-                    )) = info
-                    {
-                        let text = get_window_text_utf8(ocr_edit);
-                        let next_target = next_toggle_target(
-                            last_target.as_deref(),
-                            last_source.as_deref(),
-                            last_failed,
-                            &text,
-                            &configured_target,
-                        );
-                        start_translation(hwnd, cell, next_target);
+                    // 取不到生效中的配置时禁止使用默认公共服务或上次请求的旧凭据。
+                    if let Some(config) = crate::current_config() {
+                        start_translation(hwnd, cell, config);
+                    } else if let Ok(label) = cell.try_borrow().map(|st| st.trans_label) {
+                        set_window_text_utf8(label, "翻译结果（设置暂不可用，请重试）");
                     }
                     LRESULT(0)
                 }
@@ -981,7 +976,7 @@ unsafe extern "system" fn result_wnd_proc(
                             st.owner_hwnd,
                             st.ocr_edit,
                             st.trans_edit,
-                            st.last_translation_failed,
+                            st.history.failed,
                         )
                     });
                     if let Some((owner, ocr_edit, trans_edit, failed)) = info {
@@ -1034,7 +1029,7 @@ unsafe extern "system" fn result_wnd_proc(
                             Err(err) => (true, "翻译结果（失败）".to_string(), to_crlf(&err)),
                         };
                         if let Ok(mut st) = cell.try_borrow_mut() {
-                            st.last_translation_failed = failed;
+                            st.history.failed = failed;
                         }
                         // Borrow dropped before SetWindowTextW so WM_CTLCOLORSTATIC succeeds.
                         set_window_text_utf8(trans_label, &label_text);
@@ -1107,6 +1102,20 @@ mod tests {
             next_toggle_target(Some("en"), Some("你好"), false, "Hello again", "auto"),
             "zh-CN"
         );
+    }
+
+    #[test]
+    fn changed_target_overrides_both_language_toggle_and_retry() {
+        let mut history = TranslationHistory::default();
+        assert_eq!(history.begin("Hello", "auto"), "zh-CN");
+        assert_eq!(history.begin("Hello", "ja"), "ja");
+        history.failed = true;
+        assert_eq!(history.begin("Hello", "ko"), "ko");
+        assert!(!history.failed);
+        history.failed = true;
+        assert_eq!(history.begin("Hello", "ko"), "ko");
+        assert_eq!(history.begin("Hello", "auto"), "zh-CN");
+        assert_eq!(history.begin("Hello", "auto"), "en");
     }
 
     #[test]

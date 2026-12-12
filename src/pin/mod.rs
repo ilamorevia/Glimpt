@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::ptr;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Once;
 
 use windows::core::{w, PCWSTR};
@@ -137,6 +137,7 @@ impl PinLayout {
 pub struct PinManager {
     owner_hwnd: HWND,
     windows: Rc<RefCell<Vec<HWND>>>,
+    settings: Weak<RefCell<AppConfig>>,
     factory: Option<ID2D1Factory>,
     dwrite_factory: Option<IDWriteFactory>,
 }
@@ -153,6 +154,7 @@ impl PinManager {
         Self {
             owner_hwnd: HWND::default(),
             windows: Rc::new(RefCell::new(Vec::new())),
+            settings: Weak::new(),
             factory: None,
             dwrite_factory: None,
         }
@@ -161,6 +163,24 @@ impl PinManager {
     /// Sets the controller/owner HWND used when pin windows spawn OCR/translation result windows.
     pub fn set_owner(&mut self, owner: HWND) {
         self.owner_hwnd = owner;
+    }
+
+    /// 在窗口线程更新所有贴图的操作参数。已打开的保存对话框和进行中的 OCR 继续使用原快照；
+    /// 现有图片、位置、缩放、透明度和旋转状态不随配置变更。
+    pub fn apply_settings(&self, config: &AppConfig) {
+        if let Some(settings) = self.settings.upgrade() {
+            settings.borrow_mut().clone_from(config);
+        }
+    }
+
+    // 共享同一份配置，无需向各 HWND 传递裸指针。最后一个窗口销毁后不保留旧 Key。
+    fn window_settings(&mut self, initial: &AppConfig) -> Rc<RefCell<AppConfig>> {
+        if let Some(settings) = self.settings.upgrade() {
+            return settings;
+        }
+        let settings = Rc::new(RefCell::new(initial.clone()));
+        self.settings = Rc::downgrade(&settings);
+        settings
     }
 
     fn ensure_factory(&mut self) -> Result<ID2D1Factory, String> {
@@ -269,7 +289,7 @@ impl PinManager {
         let mut state = PinWindowState {
             hwnd,
             owner_hwnd: self.owner_hwnd,
-            config: config.clone(),
+            config: self.window_settings(config),
             registry: Rc::clone(&self.windows),
             factory,
             dwrite_factory,
@@ -292,10 +312,6 @@ impl PinManager {
             collapsed: false,
             pre_collapse_scale: layout.scale,
             is_focused: false,
-            zoom_step: config.pin_zoom_step.clamp(0.02, 0.5),
-            opacity_step: config.pin_opacity_step.clamp(0.02, 0.5),
-            default_save_format: config.default_save_format.clone(),
-            jpeg_quality: config.jpeg_quality,
             dragging: false,
             drag_offset_x: 0,
             drag_offset_y: 0,
@@ -427,7 +443,7 @@ fn zoom_limits(initial: f32, long_side: u32, device_limit: u32) -> (f32, f32) {
 struct PinWindowState {
     hwnd: HWND,
     owner_hwnd: HWND,
-    config: AppConfig,
+    config: Rc<RefCell<AppConfig>>,
     registry: Rc<RefCell<Vec<HWND>>>,
     factory: ID2D1Factory,
     dwrite_factory: IDWriteFactory,
@@ -450,10 +466,6 @@ struct PinWindowState {
     collapsed: bool,
     pre_collapse_scale: f32,
     is_focused: bool,
-    zoom_step: f32,
-    opacity_step: f32,
-    default_save_format: String,
-    jpeg_quality: u8,
     dragging: bool,
     drag_offset_x: i32,
     drag_offset_y: i32,
@@ -937,11 +949,14 @@ fn pin_copy_to_clipboard(cell: &RefCell<PinWindowState>) {
 
 fn pin_save_as(hwnd: HWND, cell: &RefCell<PinWindowState>) {
     let (img, default_format, jpeg_quality) = match cell.try_borrow() {
-        Ok(state) => (
-            state.transformed_image(),
-            state.default_save_format.clone(),
-            state.jpeg_quality,
-        ),
+        Ok(state) => {
+            let config = state.config.borrow();
+            (
+                state.transformed_image(),
+                config.default_save_format.clone(),
+                config.jpeg_quality,
+            )
+        }
         Err(_) => return,
     };
     if let Some(path) = tray::show_save_image_dialog(hwnd, &default_format) {
@@ -950,17 +965,17 @@ fn pin_save_as(hwnd: HWND, cell: &RefCell<PinWindowState>) {
 }
 
 fn pin_run_ocr(hwnd: HWND, cell: &RefCell<PinWindowState>, auto_translate: bool) {
-    // Always extract owned data and drop the RefCell borrow before running OCR or opening UI windows.
+    // OCR 与结果窗口可能处理嵌套消息，先取快照并释放窗口状态和配置的借用。
     let (img, owner_hwnd, cfg) = match cell.try_borrow() {
-        Ok(state) => (
-            state.transformed_image(),
-            if state.owner_hwnd.is_invalid() {
+        Ok(state) => {
+            let config = state.config.borrow().clone();
+            let owner = if state.owner_hwnd.is_invalid() {
                 hwnd
             } else {
                 state.owner_hwnd
-            },
-            state.config.clone(),
-        ),
+            };
+            (state.transformed_image(), owner, config)
+        }
         Err(_) => return,
     };
     let text = match crate::ocr::recognize_image(&img, &cfg.ocr_language) {
@@ -991,13 +1006,14 @@ fn show_pin_context_menu(hwnd: HWND, cell: &RefCell<PinWindowState>) {
     let (click_through, collapsed, copy_hk, save_hk, ocr_hk, translate_hk) = cell
         .try_borrow()
         .map(|s| {
+            let config = s.config.borrow();
             (
                 s.click_through,
                 s.collapsed,
-                s.config.overlay_copy_hotkey.clone(),
-                s.config.overlay_save_hotkey.clone(),
-                s.config.ocr_hotkey.clone(),
-                s.config.translate_hotkey.clone(),
+                config.overlay_copy_hotkey.clone(),
+                config.overlay_save_hotkey.clone(),
+                config.ocr_hotkey.clone(),
+                config.translate_hotkey.clone(),
             )
         })
         .unwrap_or_else(|_| {
@@ -1394,10 +1410,11 @@ unsafe extern "system" fn pin_wnd_proc(
 
             if ctrl_down {
                 if let Ok(mut state) = cell.try_borrow_mut() {
+                    let step = state.config.borrow().pin_opacity_step.clamp(0.02, 0.5);
                     if delta > 0 {
-                        state.opacity = (state.opacity + state.opacity_step).min(MAX_OPACITY);
+                        state.opacity = (state.opacity + step).min(MAX_OPACITY);
                     } else if delta < 0 {
-                        state.opacity = (state.opacity - state.opacity_step).max(MIN_OPACITY);
+                        state.opacity = (state.opacity - step).max(MIN_OPACITY);
                     }
                     state.apply_opacity();
                     let pct = (state.opacity * 100.0).round() as i32;
@@ -1410,7 +1427,7 @@ unsafe extern "system" fn pin_wnd_proc(
                     if state.collapsed {
                         None
                     } else {
-                        let factor = 1.0 + state.zoom_step;
+                        let factor = 1.0 + state.config.borrow().pin_zoom_step.clamp(0.02, 0.5);
                         let (min, max) = state.zoom_limits;
                         let new_scale = if delta > 0 {
                             (state.scale * factor).min(max)
@@ -1448,11 +1465,12 @@ unsafe extern "system" fn pin_wnd_proc(
             }
 
             let hotkeys = cell.try_borrow().ok().map(|s| {
+                let config = s.config.borrow();
                 (
-                    s.config.overlay_copy_hotkey.clone(),
-                    s.config.overlay_save_hotkey.clone(),
-                    s.config.ocr_hotkey.clone(),
-                    s.config.translate_hotkey.clone(),
+                    config.overlay_copy_hotkey.clone(),
+                    config.overlay_save_hotkey.clone(),
+                    config.ocr_hotkey.clone(),
+                    config.translate_hotkey.clone(),
                 )
             });
 
@@ -1909,6 +1927,35 @@ mod tests {
     }
 
     #[test]
+    fn settings_refresh_existing_and_future_pins_but_not_in_flight_operations() {
+        let mut manager = PinManager::new();
+        let initial = AppConfig::default();
+        let first = manager.window_settings(&initial);
+        let second = manager.window_settings(&initial);
+        let in_flight = first.borrow().clone();
+        let updated = AppConfig {
+            pin_zoom_step: 0.22,
+            pin_opacity_step: 0.33,
+            default_save_format: "jpeg".to_string(),
+            jpeg_quality: 80,
+            ocr_language: "ja-JP".to_string(),
+            ..AppConfig::default()
+        };
+        manager.apply_settings(&updated);
+        let third = manager.window_settings(&updated);
+        for settings in [first, second, third] {
+            let cfg = settings.borrow();
+            assert_eq!(cfg.pin_zoom_step, 0.22);
+            assert_eq!(cfg.pin_opacity_step, 0.33);
+            assert_eq!(cfg.default_save_format, "jpeg");
+            assert_eq!(cfg.jpeg_quality, 80);
+            assert_eq!(cfg.ocr_language, "ja-JP");
+        }
+        assert_eq!(in_flight.ocr_language, initial.ocr_language);
+        assert!(manager.settings.upgrade().is_none());
+    }
+
+    #[test]
     fn direct2d_upload_reuses_opaque_pixels_and_preserves_straight_alpha() {
         let opaque = [10, 20, 30, 255];
         assert!(matches!(premultiplied_bgra(&opaque), Cow::Borrowed(_)));
@@ -1977,6 +2024,16 @@ mod tests {
         assert!(bounds.top >= work.top && bounds.bottom <= work.bottom);
         assert!(bounds.bottom - bounds.top <= (work.bottom - work.top) * 85 / 100);
 
+        let updated = AppConfig {
+            pin_zoom_step: 0.25,
+            pin_opacity_step: 0.05,
+            ..AppConfig::default()
+        };
+        manager.apply_settings(&updated);
+        let mut after = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut after) }.unwrap();
+        assert_eq!(bounds, after);
+
         // 仅访问本线程刚创建的测试窗口。直接核对提交给复制、保存的图像，不触碰用户剪贴板。
         {
             let ptr =
@@ -1984,6 +2041,10 @@ mod tests {
             assert!(!ptr.is_null());
             let mut state = unsafe { &*ptr }.borrow_mut();
             state.render().unwrap();
+            assert_eq!(state.config.borrow().pin_zoom_step, 0.25);
+            assert_eq!(state.config.borrow().pin_opacity_step, 0.05);
+            assert_eq!(state.scale, state.initial_scale);
+            assert_eq!(state.opacity, 1.0);
             assert!(Rc::ptr_eq(&image, &state.transformed_image()));
             assert_eq!(
                 state.strips.last().unwrap().bounds.bottom,

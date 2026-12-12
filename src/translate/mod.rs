@@ -1,5 +1,5 @@
-//! Lightweight native Windows translation engine built directly on WinHTTP (`winhttp.dll`)
-//! with zero external HTTP client dependencies.
+//! 通过 WinHTTP 调用内置或自定义翻译服务。只有内置通道可尝试其他公共服务；
+//! 自定义请求的地址、认证信息和服务端错误正文不进入错误提示。
 
 use std::ffi::c_void;
 use std::fmt::Write as _;
@@ -9,10 +9,10 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Networking::WinHttp::{
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 
 use crate::config::AppConfig;
@@ -38,25 +38,28 @@ const BROWSER_USER_AGENT: PCWSTR = w!(
 );
 
 #[derive(Debug, Clone, Copy)]
-struct HttpTimeouts {
+struct RequestPolicy {
     resolve_ms: i32,
     connect_ms: i32,
     send_ms: i32,
     receive_ms: i32,
+    allow_redirects: bool,
 }
 
-const PUBLIC_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+const PUBLIC_POLICY: RequestPolicy = RequestPolicy {
     resolve_ms: PUBLIC_RESOLVE_TIMEOUT_MS,
     connect_ms: PUBLIC_CONNECT_TIMEOUT_MS,
     send_ms: PUBLIC_SEND_TIMEOUT_MS,
     receive_ms: PUBLIC_RECEIVE_TIMEOUT_MS,
+    allow_redirects: true,
 };
 
-const OPENAI_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+const CUSTOM_POLICY: RequestPolicy = RequestPolicy {
     resolve_ms: PUBLIC_RESOLVE_TIMEOUT_MS,
     connect_ms: 5_000,
     send_ms: PUBLIC_SEND_TIMEOUT_MS,
     receive_ms: OPENAI_RECEIVE_TIMEOUT_MS,
+    allow_redirects: false,
 };
 
 /// Successful translation output returned by [`translate_text`].
@@ -272,7 +275,7 @@ fn http_request(
     url: &str,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
-    timeouts: HttpTimeouts,
+    policy: RequestPolicy,
 ) -> Result<(u32, Vec<u8>), String> {
     let parsed = parse_url(url)?;
 
@@ -302,10 +305,10 @@ fn http_request(
     unsafe {
         let _ = WinHttpSetTimeouts(
             session.raw(),
-            timeouts.resolve_ms,
-            timeouts.connect_ms,
-            timeouts.send_ms,
-            timeouts.receive_ms,
+            policy.resolve_ms,
+            policy.connect_ms,
+            policy.send_ms,
+            policy.receive_ms,
         );
     }
 
@@ -336,6 +339,19 @@ fn http_request(
     };
     let request = HInternetGuard::new(request_raw)
         .ok_or_else(|| format!("创建 HTTP 请求失败: {}", parsed.host))?;
+
+    // 用户只授权把识别内容和可选的 Key 交给指定服务，不能让 WinHTTP 自动转发到其他地址。
+    if !policy.allow_redirects {
+        let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
+        unsafe {
+            WinHttpSetOption(
+                Some(request.raw() as *const c_void),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                Some(&never),
+            )
+            .map_err(|_| "无法禁用自定义翻译请求重定向".to_string())?;
+        }
+    }
 
     for &(k, v) in headers {
         let header_line = format!("{k}: {v}\r\n");
@@ -720,17 +736,13 @@ pub fn parse_lingva_response(body: &str, target_lang: &str) -> Result<Translatio
     })
 }
 
-/// Parses an OpenAI-compatible `/chat/completions` JSON response.
+/// 解析兼容 `/chat/completions` 的响应；失败仅返回固定说明，避免回显服务端返回的敏感信息。
 pub fn parse_openai_response(body: &str, target_lang: &str) -> Result<TranslationResult, String> {
     let root: Value =
-        serde_json::from_str(body).map_err(|e| format!("解析自定义翻译 API 响应失败: {e}"))?;
+        serde_json::from_str(body).map_err(|_| "自定义翻译接口未返回有效 JSON".to_string())?;
 
-    if let Some(err_msg) = root
-        .get("error")
-        .and_then(|e| e.get("message"))
-        .and_then(|m| m.as_str())
-    {
-        return Err(format!("自定义翻译 API 错误: {err_msg}"));
+    if root.get("error").is_some_and(|err| !err.is_null()) {
+        return Err("自定义翻译接口返回错误，请检查模型、API Key 和服务状态。".to_string());
     }
 
     let content = root
@@ -773,16 +785,10 @@ fn normalize_openai_url(raw: &str) -> String {
     }
 }
 
-fn translate_via_openai(
-    text: &str,
-    api_url: &str,
-    api_key: &str,
-    target_lang: &str,
-) -> Result<TranslationResult, String> {
-    let endpoint = normalize_openai_url(api_url);
+fn openai_payload(text: &str, model: &str, target_lang: &str) -> Value {
     let target_name = target_lang_prompt_name(target_lang);
-    let payload = json!({
-        "model": "gpt-4o-mini",
+    json!({
+        "model": model,
         "temperature": 0.2,
         "messages": [
             {
@@ -796,15 +802,31 @@ fn translate_via_openai(
                 "content": text
             }
         ]
-    });
+    })
+}
+
+fn translate_via_openai(
+    text: &str,
+    config: &AppConfig,
+    target_lang: &str,
+) -> Result<TranslationResult, String> {
+    let endpoint = normalize_openai_url(&config.translate_api_url);
+    let model = config.translate_model.trim();
+    if endpoint.is_empty() || model.is_empty() {
+        return Err("请在设置中心填写自定义翻译服务地址与模型名。".to_string());
+    }
+    let payload = openai_payload(text, model, target_lang);
     let body_bytes =
-        serde_json::to_vec(&payload).map_err(|e| format!("序列化翻译请求 JSON 失败: {e}"))?;
+        serde_json::to_vec(&payload).map_err(|_| "序列化翻译请求 JSON 失败".to_string())?;
 
     let mut headers: Vec<(&str, String)> = vec![
         ("Content-Type", "application/json; charset=utf-8".to_string()),
         ("Accept", "application/json".to_string()),
     ];
-    let key = api_key.trim();
+    let key = config.translate_api_key.trim();
+    if key.chars().any(char::is_control) {
+        return Err("自定义翻译 API Key 不能包含控制字符。".to_string());
+    }
     if !key.is_empty() {
         headers.push(("Authorization", format!("Bearer {key}")));
     }
@@ -815,23 +837,15 @@ fn translate_via_openai(
         &endpoint,
         &header_refs,
         Some(&body_bytes),
-        OPENAI_TIMEOUTS,
-    )?;
-    let body_str = String::from_utf8_lossy(&bytes);
+        CUSTOM_POLICY,
+    )
+    .map_err(|_| "自定义翻译请求失败，请检查服务地址、网络或系统代理。".to_string())?;
+
+    // 非成功响应可能携带认证信息、请求正文等诊断内容，只显示 HTTP 状态码。
     if !(200..300).contains(&status) {
-        if let Ok(root) = serde_json::from_str::<Value>(&body_str) {
-            if let Some(msg) = root
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(|m| m.as_str())
-                .filter(|s| !s.trim().is_empty())
-            {
-                return Err(format!("自定义翻译接口返回 HTTP {status}: {msg}"));
-            }
-        }
         return Err(format!("自定义翻译接口返回 HTTP {status}"));
     }
-    parse_openai_response(&body_str, target_lang)
+    parse_openai_response(&String::from_utf8_lossy(&bytes), target_lang)
 }
 
 fn translate_chunked<F>(
@@ -900,7 +914,7 @@ fn translate_via_google_single_chunk(
             ("Accept", "application/json"),
         ],
         Some(form_body.as_bytes()),
-        PUBLIC_TIMEOUTS,
+        PUBLIC_POLICY,
     )?;
     if !(200..300).contains(&status) {
         return Err(format!("Google 返回 HTTP {status}"));
@@ -931,7 +945,7 @@ fn translate_via_google_clients5_chunk(
             ("Accept", "application/json"),
         ],
         Some(form_body.as_bytes()),
-        PUBLIC_TIMEOUTS,
+        PUBLIC_POLICY,
     )?;
     if !(200..300).contains(&status) {
         return Err(format!("Google(clients5) 返回 HTTP {status}"));
@@ -962,7 +976,7 @@ fn translate_via_mymemory_chunk(
         &url,
         &[("Accept", "application/json")],
         None,
-        PUBLIC_TIMEOUTS,
+        PUBLIC_POLICY,
     )?;
     if !(200..300).contains(&status) {
         return Err(format!("MyMemory 返回 HTTP {status}"));
@@ -991,7 +1005,7 @@ fn translate_via_lingva_chunk(text: &str, target_lang: &str) -> Result<Translati
         &url,
         &[("Accept", "application/json")],
         None,
-        PUBLIC_TIMEOUTS,
+        PUBLIC_POLICY,
     )?;
     if !(200..300).contains(&status) {
         return Err(format!("Lingva 返回 HTTP {status}"));
@@ -1006,14 +1020,20 @@ fn translate_via_lingva(text: &str, target_lang: &str) -> Result<TranslationResu
     })
 }
 
-/// Translates `text` using either the user-configured OpenAI-compatible API or the zero-config
-/// public fallback chain (`Google POST -> MyMemory chunked -> Google clients5 POST -> Lingva`)
-/// over native Windows WinHTTP.
+/// 按当前配置联网翻译非空文本；非空的 `target_override` 优先于配置中的目标语言。
+/// 仅内置服务可在多个公共接口间重试。自定义服务失败或配置无效时直接返回错误。
 pub fn translate_text(
     text: &str,
     config: &AppConfig,
     target_override: Option<&str>,
 ) -> Result<TranslationResult, String> {
+    // 只有明确的内置模式才能联网调用公共服务。启动时配置加载失败会传入运行时专用的
+    // unavailable，此时无法确认用户授权的翻译通道，修复并重载前拒绝所有翻译请求。
+    let custom = match config.translate_provider.as_str() {
+        "custom" => true,
+        "builtin" => false,
+        _ => return Err("配置文件加载失败，请修复并重新加载后再翻译。".to_string()),
+    };
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("没有可翻译的文本".to_string());
@@ -1025,14 +1045,8 @@ pub fn translate_text(
         .unwrap_or(&config.translate_target_lang);
     let target_lang = detect_target_lang(trimmed, configured_or_override);
 
-    if !config.translate_api_url.trim().is_empty() {
-        return translate_via_openai(
-            trimmed,
-            &config.translate_api_url,
-            &config.translate_api_key,
-            target_lang,
-        )
-        .map_err(|e| format!("自定义翻译服务失败：{e}"));
+    if custom {
+        return translate_via_openai(trimmed, config, target_lang);
     }
 
     let mut errors = Vec::new();
@@ -1059,7 +1073,7 @@ pub fn translate_text(
     }
 
     Err(format!(
-        "翻译失败：所有在线翻译服务均不可达（{}）。请检查网络或系统代理，或在 config.toml 中配置 translate_api_url。",
+        "翻译失败：所有内置翻译服务均不可达（{}）。请检查网络或系统代理，或在设置中心选择自定义翻译服务。",
         errors.join("；")
     ))
 }
@@ -1186,9 +1200,55 @@ mod tests {
             }
         );
 
-        let api_err = r#"{"error":{"message":"Invalid API key"}}"#;
+        let api_err = r#"{"error":{"message":"synthetic error response"}}"#;
         let err = parse_openai_response(api_err, "zh-CN").unwrap_err();
-        assert!(err.contains("Invalid API key"));
+        assert!(!err.contains("synthetic"));
+    }
+
+    #[test]
+    fn custom_translation_uses_configured_model_and_target() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.translate_model, "gpt-4o-mini");
+        let payload = openai_payload("示例", "local/test-model", "ja");
+        assert_eq!(payload["model"], "local/test-model");
+        assert!(payload["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Japanese"));
+        assert_eq!(payload["messages"][1]["content"], "示例");
+    }
+
+    #[test]
+    fn invalid_custom_settings_fail_locally_without_disclosing_details() {
+        // 非 HTTP 地址在解析阶段即失败，整个测试不建立网络连接。
+        let mut cfg = AppConfig {
+            translate_provider: "custom".to_string(),
+            translate_api_url: "invalid://synthetic-address".to_string(),
+            translate_api_key: "synthetic-key".to_string(),
+            ..AppConfig::default()
+        };
+        let err = translate_text("synthetic-source", &cfg, None).unwrap_err();
+        assert!(err.contains("自定义翻译请求失败"));
+        assert!(!err.contains("synthetic"));
+
+        cfg.translate_api_url.clear();
+        let err = translate_text("synthetic-source", &cfg, None).unwrap_err();
+        assert!(err.contains("服务地址"));
+    }
+
+    #[test]
+    fn unavailable_or_unknown_provider_blocks_all_requests_until_reloaded() {
+        for provider in ["unavailable", "unknown", ""] {
+            let cfg = AppConfig {
+                translate_provider: provider.into(),
+                translate_api_url: "invalid://synthetic-address".into(),
+                ..AppConfig::default()
+            };
+            assert_eq!(
+                translate_text("示例", &cfg, Some("en")).unwrap_err(),
+                "配置文件加载失败，请修复并重新加载后再翻译。"
+            );
+        }
     }
 
     #[test]

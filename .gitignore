@@ -2,6 +2,11 @@
 target/
 .cargo/
 
+# 开发机个人设置（可能含 API Key）及便携打包目录
+/config.toml
+/.config.toml.*.tmp
+/dist/
+
 # Self-updater staging / rollback binaries
 *.old
 *.new

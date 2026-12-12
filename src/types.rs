@@ -179,6 +179,10 @@ impl ColorRgba {
     /// Parses `#RRGGBB` or `#RRGGBBAA` (with or without leading `#`).
     pub fn from_hex(hex: &str) -> Option<Self> {
         let s = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+        // 设置中心允许粘贴任意文本，按字节分通道前必须排除多字节字符。
+        if !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
         match s.len() {
             6 => {
                 let r = u8::from_str_radix(&s[0..2], 16).ok()?;

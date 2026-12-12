@@ -1,0 +1,58 @@
+# Glimpt 配置。请先退出程序再手动编辑，或在设置中心重新加载。
+# 本文件可能包含明文 API Key，请勿上传或分享个人配置。
+config_version = 2
+
+[general]
+# system 跟随系统，light 浅色，dark 深色；只影响设置中心。
+theme = "system"
+
+[hotkeys.global]
+capture = "F1"
+scroll = "F2"
+pin = "F3"
+
+[hotkeys.overlay]
+ocr = "O"
+translate = "T"
+scroll = "L"
+copy_color = "C"
+copy = "Ctrl+C"
+save = "Ctrl+S"
+pin = "Ctrl+T"
+undo = "Ctrl+Z"
+redo = "Ctrl+Y"
+
+[capture]
+# 格式为 png 或 jpeg；JPEG 质量为 1～100。
+format = "png"
+jpeg_quality = 92
+
+[annotation]
+# 颜色用 #RRGGBB 或 #RRGGBBAA；线宽 1～24，字号 10～96，马赛克块 2～100。
+color = "#FF3B30"
+stroke_width = 3.0
+font_size = 18.0
+mosaic_block_size = 10
+
+[pin]
+# 贴图每次调节的比例，0.02～0.5 表示 2%～50%。
+zoom_step = 0.1
+opacity_step = 0.1
+
+[ocr]
+# auto 自动选择，也可填写已安装的系统语言标记。
+language = "auto"
+
+[translation]
+# builtin 使用内置联网服务；custom 使用自定义 OpenAI 兼容地址，失败不回退。
+provider = "builtin"
+target_language = "auto"
+api_url = ""
+api_key = ""
+model = "gpt-4o-mini"
+
+[update]
+# 仅在手动指定更新源后启用启动检查。
+auto_check = false
+repo = ""
+manifest_url = ""
