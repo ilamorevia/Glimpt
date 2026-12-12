@@ -1,6 +1,6 @@
 name: Windows package check
 
-# Development only. A tag must not publish binaries or create a Release.
+# 仅手动验证便携包，不通过标签发布或上传产物。
 on:
   workflow_dispatch:
 
@@ -15,23 +15,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust stable toolchain
+      - name: Install Rust stable toolchain and Clippy
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binary
-        run: cargo build --release --locked
-
-      - name: Generate and verify SHA-256 checksum
+      - name: Verify portable build, default configuration, ZIP and SHA-256 checksums
         shell: pwsh
-        run: |
-          $exe = Get-Item -LiteralPath 'target/release/Glimpt.exe'
-          $hash = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          $checksum = "$($exe.FullName).sha256"
-          "$hash  $($exe.Name)" | Set-Content -LiteralPath $checksum -Encoding ascii
-          if ((Get-Content -LiteralPath $checksum) -cnotmatch '^[a-f0-9]{64}  Glimpt\.exe$') {
-            throw 'Invalid Glimpt.exe.sha256 format'
-          }
-          Get-Content -LiteralPath $checksum
+        run: ./scripts/package.ps1
